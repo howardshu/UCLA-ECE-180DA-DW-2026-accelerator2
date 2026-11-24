@@ -32,12 +32,19 @@ TB   := $(COMMON)/cnn_ext_mem.sv tb/tb_team.sv
 VFLAGS := --binary --timing -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY \
           -Wno-UNUSEDPARAM -Wno-IMPORTSTAR -Wno-VARHIDDEN
 
-.PHONY: model sim sim-sync sim-pe lint lint-pe clean
+.PHONY: model sim sim-sync sim-pe sim-window lint lint-pe clean
 
 PE_RTL := rtl/pe/mac_unit.sv rtl/pe/accumulator.sv rtl/pe/pe_top.sv
 
 lint-pe:
 	verilator --lint-only -Wall --top-module pe_top $(PE_RTL)
+
+# Standalone Conv1 window-generator checks (optional: WINDOW_ARGS=+seed=123).
+sim-window:
+	@mkdir -p $(BUILD)/window
+	verilator $(VFLAGS) --top-module tb_window --Mdir $(BUILD)/window \
+	    rtl/acc_window.sv tb/tb_window.sv -o Vtb
+	$(BUILD)/window/Vtb $(WINDOW_ARGS)
 
 sim-pe:
 	@mkdir -p $(BUILD)/pe
