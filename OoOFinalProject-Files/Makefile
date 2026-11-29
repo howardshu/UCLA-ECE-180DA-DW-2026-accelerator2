@@ -32,7 +32,7 @@ TB   := $(COMMON)/cnn_ext_mem.sv tb/tb_team.sv
 VFLAGS := --binary --timing -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY \
           -Wno-UNUSEDPARAM -Wno-IMPORTSTAR -Wno-VARHIDDEN
 
-.PHONY: model sim sim-sync sim-pe sim-window lint lint-pe clean
+.PHONY: model sim sim-sync sim-pe sim-window sim-tree sim-array lint lint-pe clean
 
 PE_RTL := rtl/pe/mac_unit.sv rtl/pe/accumulator.sv rtl/pe/pe_top.sv
 
@@ -79,3 +79,20 @@ lint: $(COMMON)/accelerator_pkg.sv
 
 clean:
 	rm -rf $(BUILD)
+
+# Standalone reduction tree (optional: TREE_ARGS=+seed=123).
+sim-tree:
+	@mkdir -p $(BUILD)/tree
+	verilator $(VFLAGS) --top-module tb_tree --Mdir $(BUILD)/tree \
+	    rtl/acc_tree.sv tb/tb_tree.sv -o Vtb
+	$(BUILD)/tree/Vtb $(TREE_ARGS)
+
+# Standalone array; not yet connected to accelerator_top.
+# Optional: ARRAY_ARGS=+seed=123.
+sim-array:
+	@mkdir -p $(BUILD)/array
+	verilator $(VFLAGS) --top-module tb_conv_array --Mdir $(BUILD)/array \
+	    $(COMMON)/accelerator_pkg.sv \
+	    $(call pick,accelerator_cnn_pkg.sv) \
+	    rtl/acc_tree.sv rtl/acc_conv_array.sv tb/tb_conv_array.sv -o Vtb
+	$(BUILD)/array/Vtb $(ARRAY_ARGS)

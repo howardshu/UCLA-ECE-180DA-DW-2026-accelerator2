@@ -16,8 +16,13 @@ package acc_internal_pkg;
         L_FC    = 3'd5
     } layer_e;
 
-    // One PE per output channel (both convolutions have 3 output channels).
-    localparam int unsigned NUM_PE = C1_OC;
+    // New array: 25 kernel-tap multipliers per output channel
+    localparam int unsigned NUM_OC   = C1_OC;
+    localparam int unsigned NUM_TAPS = C1_K * C1_K;
+    localparam int unsigned NUM_MULT = NUM_OC * NUM_TAPS;
+
+    // Existing three-PE engine remains active until array integration
+    localparam int unsigned NUM_PE = NUM_OC;
 
     // Engine byte-address width: covers IMG (2048) and ACT_A (2048).
     localparam int unsigned BYTE_ADDR_W = 11;
