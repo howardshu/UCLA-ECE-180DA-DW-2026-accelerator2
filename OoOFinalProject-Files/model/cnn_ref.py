@@ -14,6 +14,8 @@ Semantics were inferred from the instructor golden vectors and match all six
 Usage:
   cnn_ref.py check <vector_dir>...          compare against golden_*.hex
   cnn_ref.py gen <out_dir> --seed N [...]   make a new vector + golden files
+  cnn_ref.py gen <out_dir> --fc-tie I,J     ...whose logits tie at I and J
+                                            (expected digit: min(I, J))
   cnn_ref.py trace <vector_dir> --layer conv1 --h 0 --w 0
                                             print every MAC for one output
 """
@@ -173,6 +175,16 @@ def cmd_gen(args):
     par[PAR_SHIFT1], par[PAR_SHIFT2] = args.shift1, args.shift2
     for i in range(16):
         par[PAR_CONV1_B + i] = rng.randrange(-args.bias_range, args.bias_range)
+    if args.fc_tie:
+        # Zero the FC weights so every logit equals its bias. All logits are
+        # negative (checks signed argmax initialization); I and J tie for the
+        # maximum, so the lowest-index rule must pick min(I, J).
+        ti, tj = (int(v) for v in args.fc_tie.split(','))
+        assert ti != tj and 0 <= ti < FC_O and 0 <= tj < FC_O, '--fc-tie needs two digits'
+        for i in range(FC_O * FLAT):
+            wgt[WGT_FC_BASE + i] = 0
+        for o in range(FC_O):
+            par[PAR_FC_B + o] = -1 if o in (ti, tj) else -2
     r = run(img, wgt, par, off)
     write_hex(f'{args.out}/img_mem.hex', img, 8)
     write_hex(f'{args.out}/wgt_mem.hex', wgt, 8)
@@ -222,6 +234,8 @@ def main():
     g.add_argument('--bias-range', type=int, default=4096)
     g.add_argument('--image', choices=['random', 'const'], default='random')
     g.add_argument('--image-value', type=int, default=0)
+    g.add_argument('--fc-tie', metavar='I,J', default=None,
+                   help='make logits I and J tie for the maximum')
     t = sub.add_parser('trace')
     t.add_argument('dir')
     t.add_argument('--layer', choices=['conv1', 'conv2'], default='conv1')

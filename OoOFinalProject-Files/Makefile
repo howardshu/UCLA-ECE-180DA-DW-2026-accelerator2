@@ -35,7 +35,7 @@ TB   := $(COMMON)/cnn_ext_mem.sv tb/tb_team.sv
 VFLAGS := --binary --timing -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY \
           -Wno-UNUSEDPARAM -Wno-IMPORTSTAR -Wno-VARHIDDEN
 
-.PHONY: model sim sim-sync sim-pe sim-window sim-tree sim-array sim-pool lint lint-pe clean
+.PHONY: model sim sim-sync sim-stall sim-pe sim-window sim-tree sim-array sim-pool lint lint-pe clean
 
 PE_RTL := rtl/pe/mac_unit.sv rtl/pe/accumulator.sv rtl/pe/pe_top.sv
 
@@ -68,13 +68,27 @@ sim: $(COMMON)/accelerator_pkg.sv
 	@mkdir -p $(BUILD)/async
 	verilator $(VFLAGS) --top-module tb_team -GSYNC=0 --Mdir $(BUILD)/async \
 	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(TB) -o Vtb
-	$(BUILD)/async/Vtb +vectors=$(VECTORS) +bringup=$(BRINGUP)
+	$(BUILD)/async/Vtb +vectors=$(VECTORS) +team_vectors=$(TEAM_VECTORS) +bringup=$(BRINGUP)
+
+# Our extra vectors (argmax ties, unaligned offset), passed to every tb_team run.
+TEAM_VECTORS := $(abspath tb/vectors_team)
+STALL_SEED   ?= 44257
+
+# Pseudo-random stalls inside the conv engine, both memory modes.
+sim-stall: $(COMMON)/accelerator_pkg.sv
+	@mkdir -p $(BUILD)/stall_async $(BUILD)/stall_sync
+	verilator $(VFLAGS) --top-module tb_team -GSYNC=0 -GSTALL_SEED=$(STALL_SEED) --Mdir $(BUILD)/stall_async \
+	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(TB) -o Vtb
+	$(BUILD)/stall_async/Vtb +vectors=$(VECTORS) +team_vectors=$(TEAM_VECTORS) +bringup=$(BRINGUP)
+	verilator $(VFLAGS) --top-module tb_team -GSYNC=1 -GSTALL_SEED=$(STALL_SEED) --Mdir $(BUILD)/stall_sync \
+	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(TB) -o Vtb
+	$(BUILD)/stall_sync/Vtb +vectors=$(VECTORS) +team_vectors=$(TEAM_VECTORS) +bringup=$(BRINGUP)
 
 sim-sync: $(COMMON)/accelerator_pkg.sv
 	@mkdir -p $(BUILD)/sync
 	verilator $(VFLAGS) --top-module tb_team -GSYNC=1 --Mdir $(BUILD)/sync \
 	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(TB) -o Vtb
-	$(BUILD)/sync/Vtb +vectors=$(VECTORS) +bringup=$(BRINGUP)
+	$(BUILD)/sync/Vtb +vectors=$(VECTORS) +team_vectors=$(TEAM_VECTORS) +bringup=$(BRINGUP)
 
 lint: $(COMMON)/accelerator_pkg.sv
 	verilator --lint-only -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-IMPORTSTAR \

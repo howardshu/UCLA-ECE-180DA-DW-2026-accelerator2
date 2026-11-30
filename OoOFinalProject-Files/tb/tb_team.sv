@@ -12,10 +12,15 @@
 //                    is overwritten by p2), 3=a2 (ACT_A readback), 4=p2
 //                    (ACT_B readback). All four layer streams are still
 //                    checked during every job. Default: full checks.
+//   +team_vectors=<dir>  also run our own vectors (tb/vectors_team): argmax
+//                    ties and an unaligned image offset
 //   -GSYNC=1         run cnn_ext_mem with REGISTERED_READ=1
+//   -GSTALL_SEED=N   (N != 0) pseudo-random source stalls inside the conv
+//                    engine; every check must still pass
 // ===========================================================================
 module tb_team #(
-    parameter bit SYNC = 1'b0
+    parameter bit          SYNC       = 1'b0,
+    parameter int unsigned STALL_SEED = 0
 );
 
     import accelerator_cnn_pkg::*;
@@ -36,7 +41,7 @@ module tb_team #(
     logic        dut_busy;
     logic [31:0] dut_cycles;
 
-    accelerator_top #(.XMEM_REGISTERED_READ(SYNC)) dut (
+    accelerator_top #(.XMEM_REGISTERED_READ(SYNC), .STALL_SEED(STALL_SEED)) dut (
         .clk_i        (clk),
         .rst_ni       (rst_n),
         .csr          (csr_if),
@@ -47,6 +52,8 @@ module tb_team #(
     );
 
     string vec_root;
+    string cur_root;     // directory load_vector reads from
+    string team_root;
     int    bringup;
     int    total_errors = 0;
     int    total_checks = 0;
@@ -133,7 +140,7 @@ module tb_team #(
         string d;
         begin
             for (int i=0; i<4; i++) begin stage_errors[i]=0; stage_writes[i]=0; end
-            d = {vec_root, "/", name};
+            d = {cur_root, "/", name};
             xmem.load(d);
             $readmemh({d, "/golden_a1.hex"}, gold_a1);
             $readmemh({d, "/golden_p1.hex"}, gold_p1);
@@ -199,6 +206,30 @@ module tb_team #(
     task automatic check_res(output int errs);
         cmp_mem(MEM_RES, RES_MAGIC + 1, 0, errs);
     endtask
+
+    // Back-to-back debug reads: a new (sel, addr) every cycle, each result
+    // collected one cycle later while the next request is already driven.
+    task automatic dbg_burst(input mem_sel_e sel [], input int addr [],
+                             output logic [31:0] data []);
+        begin
+            data = new [sel.size()];
+            @(negedge clk);
+            for (int k = 0; k <= sel.size(); k++) begin
+                if (k < sel.size()) begin
+                    acc_dbg.sel  = sel[k];
+                    acc_dbg.addr = 11'(addr[k]);
+                end
+                @(negedge clk);
+                if (k < sel.size()) data[k] = acc_dbg.rdata;
+            end
+        end
+    endtask
+
+    // Busy cycles in which the (test-only) stall input was high. It only
+    // blocks new source reads, so it costs cycles during RUN only.
+    int stall_cycles;
+    initial stall_cycles = 0;
+    always @(posedge clk) if (rst_n && dut.conv_stall && dut_busy) stall_cycles++;
 
     // ----- CSR handshake ----------------------------------------------------
     task automatic do_reset();
@@ -303,10 +334,13 @@ module tb_team #(
             $fatal(1);
         end
         if (!$value$plusargs("bringup=%d", bringup)) bringup = 0;
+        if (!$value$plusargs("team_vectors=%s", team_root)) team_root = "";
+        cur_root = vec_root;
 
-        $display("=== tb_team  (cnn_ext_mem REGISTERED_READ=%0d, %s) ===", SYNC,
+        $display("=== tb_team  (cnn_ext_mem REGISTERED_READ=%0d, %s%s) ===", SYNC,
                  bringup != 0 ? $sformatf("bring-up: layer %0d", bringup)
-                              : "full checks");
+                              : "full checks",
+                 STALL_SEED != 0 ? $sformatf(", stalls seed %0d", STALL_SEED) : "");
         do_reset();
 
         // ---- 1. every vector ---------------------------------------------
@@ -382,7 +416,126 @@ module tb_team #(
         check_layer(4, e2);
         report("recovers from reset during pooling", e + herrs + e2 + (err ? 1 : 0));
 
+        // ---- 8. our own vectors: argmax ties, unaligned offset --------------
+        if (team_root != "") begin
+            cur_root = team_root;
+            check_vector("fc_tie_3_7",   32'h000);   // all logits < 0, tie 3/7 -> 3
+            check_vector("fc_tie_8_9",   32'h000);   // tie at the end -> 8
+            check_vector("rand_off_123", 32'h123);   // any offset where the image fits
+            cur_root = vec_root;
+        end
+
+        // ---- 9. bad MAGIC / bad version: error + done, MAGIC cleared -------
+        load_vector("v0_box");
+        xmem.par[PAR_MAGIC] = ~MAGIC;
+        run_job(32'h000, IMG_PIXELS, cyc, err, herrs);
+        dbg_read(MEM_RES, RES_MAGIC, word);
+        report("bad MAGIC raises error and completes",
+               herrs + (err ? 0 : 1) + (word == 32'd0 ? 0 : 1));
+
+        load_vector("v0_box");
+        xmem.par[PAR_VERSION] = xmem.par[PAR_VERSION] + 1;
+        run_job(32'h000, IMG_PIXELS, cyc, err, herrs);
+        dbg_read(MEM_RES, RES_MAGIC, word);
+        report("bad version raises error and completes",
+               herrs + (err ? 0 : 1) + (word == 32'd0 ? 0 : 1));
+
+        check_vector("v3_zeros", 32'h000);
+        report("error clears after bad MAGIC/version", csr_if.error ? 1 : 0);
+
+        // ---- 10. CSR fields changed mid-job are ignored --------------------
+        load_vector("v2_random");
+        @(negedge clk);
+        csr_if.memory_location = 32'h000;
+        csr_if.length          = IMG_PIXELS;
+        csr_if.activate        = 1'b1;
+        repeat (300) @(posedge clk);
+        @(negedge clk);
+        csr_if.memory_location = 32'h400;
+        csr_if.length          = 32'd5;
+        begin
+            int guard;
+            guard = 0;
+            while (!csr_if.done && guard < 100_000) begin @(posedge clk); guard++; end
+            e2 = csr_if.done ? 0 : 1;
+        end
+        err = csr_if.error;
+        @(negedge clk);
+        csr_if.activate = 1'b0;
+        repeat (3) @(posedge clk);
+        check_res(e);
+        report("CSR fields changed mid-job are ignored", e + e2 + (err ? 1 : 0));
+
+        // ---- 11. activate pulsed for one cycle still runs the job ----------
+        load_vector("v4_ones");
+        @(negedge clk);
+        csr_if.memory_location = 32'h000;
+        csr_if.length          = IMG_PIXELS;
+        csr_if.activate        = 1'b1;
+        @(negedge clk);
+        csr_if.activate        = 1'b0;
+        begin
+            int guard, seen_done;
+            guard = 0; seen_done = 0;
+            while ((dut_busy || guard < 2) && guard < 100_000) begin
+                @(posedge clk); guard++;
+                if (csr_if.done) seen_done = 1;
+            end
+            repeat (2) @(posedge clk);
+            if (csr_if.done) seen_done = 1;
+            e2 = (seen_done && !csr_if.done && !csr_if.error) ? 0 : 1;
+        end
+        check_res(e);
+        report("one-cycle activate pulse runs one job", e + e2);
+
+        // ---- 12. debug port over 24-bit words ------------------------------
+        // After a full job: a2 in ACT_A, p2 in ACT_B words 0..15, p1 left in
+        // ACT_B words 16..143. Mixed ACT_A / ACT_B / RES reads on consecutive
+        // cycles, crossing word boundaries, then ACT_B aliasing above 511.
+        load_vector("v2_random");
+        run_job(32'h000, IMG_PIXELS, cyc, err, herrs);
+        begin
+            mem_sel_e    sels [];
+            int          addrs [];
+            logic [31:0] data [];
+            logic [31:0] exp;
+            int          n, errs;
+            n = 3 * P2_ELEMS;
+            sels = new [n]; addrs = new [n];
+            for (int i = 0; i < P2_ELEMS; i++) begin
+                sels[3*i]   = MEM_ACT_A; addrs[3*i]   = i;
+                sels[3*i+1] = MEM_ACT_B; addrs[3*i+1] = i;
+                sels[3*i+2] = MEM_RES;   addrs[3*i+2] = i % (RES_MAGIC + 1);
+            end
+            dbg_burst(sels, addrs, data);
+            errs = 0;
+            for (int k = 0; k < n; k++) begin
+                case (sels[k])
+                    MEM_ACT_A: exp = {24'd0, gold_a2[addrs[k]]};
+                    MEM_ACT_B: exp = {24'd0, gold_p2[addrs[k]]};
+                    default:   exp = gold_res[addrs[k]];
+                endcase
+                if (data[k] !== exp) begin
+                    if (errs < 4) $display("      burst read %0d (sel %0d addr %0d): got %08h expected %08h",
+                                           k, sels[k], addrs[k], data[k], exp);
+                    errs++;
+                end
+            end
+            report("debug port: back-to-back mixed reads", herrs + errs);
+
+            // byte 512+k aliases byte k; 1023 aliases 511
+            sels  = '{MEM_ACT_B, MEM_ACT_B, MEM_ACT_B, MEM_ACT_B, MEM_ACT_B, MEM_ACT_B};
+            addrs = '{0, 512, 1, 513, 511, 1023};
+            dbg_burst(sels, addrs, data);
+            errs = (data[0] === data[1] && data[2] === data[3] && data[4] === data[5] &&
+                    data[0] === {24'd0, gold_p2[0]} && data[2] === {24'd0, gold_p2[1]}) ? 0 : 1;
+            if (errs) $display("      aliasing reads: %p", data);
+            report("debug port: ACT_B addresses above 511 alias", errs);
+        end
+
         $display("");
+        if (STALL_SEED != 0)
+            $display("stall input was high in %0d busy cycles", stall_cycles);
         if (total_errors == 0) $display("TB_TEAM PASS (%0d checks)", total_checks);
         else $fatal(1, "TB_TEAM FAIL (%0d errors across %0d checks)",
                     total_errors, total_checks);
