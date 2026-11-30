@@ -35,7 +35,7 @@ TB   := $(COMMON)/cnn_ext_mem.sv tb/tb_team.sv
 VFLAGS := --binary --timing -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY \
           -Wno-UNUSEDPARAM -Wno-IMPORTSTAR -Wno-VARHIDDEN
 
-.PHONY: model sim sim-sync sim-stall sim-pe sim-window sim-tree sim-array sim-pool lint lint-pe clean
+.PHONY: model sim sim-sync sim-stall sim-course-local sim-core wave sim-pe sim-window sim-tree sim-array sim-pool lint lint-pe clean
 
 PE_RTL := rtl/pe/mac_unit.sv rtl/pe/accumulator.sv rtl/pe/pe_top.sv
 
@@ -89,6 +89,39 @@ sim-sync: $(COMMON)/accelerator_pkg.sv
 	verilator $(VFLAGS) --top-module tb_team -GSYNC=1 --Mdir $(BUILD)/sync \
 	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(TB) -o Vtb
 	$(BUILD)/sync/Vtb +vectors=$(VECTORS) +team_vectors=$(TEAM_VECTORS) +bringup=$(BRINGUP)
+
+# The course testbench (tb/tb_accelerator.sv, unmodified) with local stand-ins
+# for the two files the course has not released: tb/course_local/acc_check.svh
+# and tb/course_local/cnn_golden_model.sv. Runs from tb/ because the bench
+# uses relative vectors/ paths. It prints ACCEL FAIL without failing the
+# simulator, so this target requires both exit 0 and the ACCEL PASS line.
+# This is local evidence, not course acceptance.
+sim-course-local: $(COMMON)/accelerator_pkg.sv
+	@mkdir -p $(BUILD)/course
+	verilator $(VFLAGS) --top-module tb_accelerator --Mdir $(BUILD)/course -Itb/course_local \
+	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(COMMON)/cnn_ext_mem.sv \
+	    tb/course_local/cnn_golden_model.sv tb/tb_accelerator.sv -o Vtb
+	cd tb && ../$(BUILD)/course/Vtb > ../$(BUILD)/course/run.log; rc=$$?; \
+	    cat ../$(BUILD)/course/run.log; \
+	    test $$rc -eq 0 && grep -q '^ACCEL PASS' ../$(BUILD)/course/run.log
+
+# Integration progress: the core's CSR program driving the accelerator through
+# a behavioral model of the backend CSR unit (accelerator_pkg semantics).
+sim-core: $(COMMON)/accelerator_pkg.sv
+	@mkdir -p $(BUILD)/core
+	verilator $(VFLAGS) -Wno-MULTIDRIVEN --top-module tb_core_model --Mdir $(BUILD)/core \
+	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(COMMON)/cnn_ext_mem.sv tb/tb_core_model.sv -o Vtb
+	$(BUILD)/core/Vtb +vectors=$(VECTORS)
+
+# One job with a VCD for the waveform viewer, plus its per-phase cycle log.
+# make wave VEC=v2_random  ->  build/wave/<VEC>.vcd
+VEC ?= v2_random
+wave: $(COMMON)/accelerator_pkg.sv
+	@mkdir -p $(BUILD)/wave
+	verilator $(VFLAGS) --trace --trace-structs --top-module tb_team -GSYNC=0 --Mdir $(BUILD)/wave \
+	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(TB) -o Vtb
+	$(BUILD)/wave/Vtb +vectors=$(VECTORS) +only=$(VEC) +phases +trace=$(abspath $(BUILD))/wave/$(VEC).vcd
+	@echo "wrote $(BUILD)/wave/$(VEC).vcd"
 
 lint: $(COMMON)/accelerator_pkg.sv
 	verilator --lint-only -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-IMPORTSTAR \

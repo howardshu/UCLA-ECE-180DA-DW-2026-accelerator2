@@ -14,6 +14,9 @@
 //                    checked during every job. Default: full checks.
 //   +team_vectors=<dir>  also run our own vectors (tb/vectors_team): argmax
 //                    ties and an unaligned image offset
+//   +phases          print each job's cycle count per phase
+//   +only=<vector>   run just that course vector (with +trace: waveform)
+//   +trace=<file>    dump a VCD of the job (build with --trace; make wave)
 //   -GSYNC=1         run cnn_ext_mem with REGISTERED_READ=1
 //   -GSTALL_SEED=N   (N != 0) pseudo-random source stalls inside the conv
 //                    engine; every check must still pass
@@ -231,6 +234,58 @@ module tb_team #(
     initial stall_cycles = 0;
     always @(posedge clk) if (rst_n && dut.conv_stall && dut_busy) stall_cycles++;
 
+    // ----- per-phase cycle log ----------------------------------------------
+    // A phase changes whenever the controller's layer or the conv engine's
+    // state changes; dut_cycles counts busy cycles from activate.
+    bit           show_phases;
+    string        phase_names [$];
+    int           phase_start [$];
+    string        cur_phase;
+
+    function automatic string phase_name();
+        if (!dut_busy) return "idle";
+        case (`DUT_LAYER)
+            acc_internal_pkg::L_CONV1, acc_internal_pkg::L_CONV2: begin
+                string l;
+                l = `DUT_LAYER == acc_internal_pkg::L_CONV1 ? "conv1" : "conv2";
+                case (dut.u_conv.state_q)
+                    dut.u_conv.S_LOAD: return {l, " weights"};
+                    dut.u_conv.S_RUN:  return {l, " stream+pool"};
+                    dut.u_conv.S_COPY: return {l, " p2 copy"};
+                    default:           return {l, " handoff"};
+                endcase
+            end
+            acc_internal_pkg::L_FC: return "fc + argmax";
+            default:                return "setup / magic";
+        endcase
+    endfunction
+
+    always @(posedge clk) begin
+        string p;
+        if (rst_n) begin
+            p = phase_name();
+            if (p != cur_phase) begin
+                if (p != "idle") begin
+                    phase_names.push_back(p);
+                    phase_start.push_back(int'(dut_cycles));
+                end
+                cur_phase = p;
+            end
+        end
+    end
+
+    task automatic print_phases(input int total);
+        if (show_phases) begin
+            for (int i = 0; i < phase_names.size(); i++) begin
+                int stop;
+                stop = (i + 1 < phase_names.size()) ? phase_start[i+1] : total;
+                $display("        %-20s %6d cycles", phase_names[i], stop - phase_start[i]);
+            end
+        end
+        phase_names.delete();
+        phase_start.delete();
+    endtask
+
     // ----- CSR handshake ----------------------------------------------------
     task automatic do_reset();
         begin
@@ -257,6 +312,8 @@ module tb_team #(
             guard  = 0;
             @(negedge clk);
             for (int i=0; i<4; i++) begin stage_errors[i]=0; stage_writes[i]=0; end
+            phase_names.delete();
+            phase_start.delete();
             csr_if.memory_location = loc;
             csr_if.length          = len;
             csr_if.activate        = 1'b1;
@@ -320,6 +377,7 @@ module tb_team #(
                              bringup != 0 ? $sformatf("layer %0d", bringup)
                                           : "result ",
                              cyc), herrs + e);
+            print_phases(cyc);
         end
     endtask
 
@@ -335,13 +393,35 @@ module tb_team #(
         end
         if (!$value$plusargs("bringup=%d", bringup)) bringup = 0;
         if (!$value$plusargs("team_vectors=%s", team_root)) team_root = "";
-        cur_root = vec_root;
+        cur_root    = vec_root;
+        show_phases = $test$plusargs("phases");
 
         $display("=== tb_team  (cnn_ext_mem REGISTERED_READ=%0d, %s%s) ===", SYNC,
                  bringup != 0 ? $sformatf("bring-up: layer %0d", bringup)
                               : "full checks",
                  STALL_SEED != 0 ? $sformatf(", stalls seed %0d", STALL_SEED) : "");
         do_reset();
+
+        // ---- waveform / single-vector mode --------------------------------
+        begin
+            string only, wave;
+            if ($value$plusargs("only=%s", only)) begin
+                if ($value$plusargs("trace=%s", wave)) begin
+                    $dumpfile(wave);
+                    $dumpvars(0, tb_team);
+                end
+                check_vector(only, only == "v5_offset" ? 32'h400 : 32'h000);
+                repeat (5) @(posedge clk);
+                // one debug read of each memory, for the waveform
+                dbg_read(MEM_ACT_A, 4, word);
+                dbg_read(MEM_ACT_B, 5, word);
+                dbg_read(MEM_RES, RES_ARGMAX, word);
+                $dumpflush;
+                if (total_errors == 0) $display("TB_TEAM PASS (%0d checks)", total_checks);
+                else $fatal(1, "TB_TEAM FAIL (%0d errors)", total_errors);
+                $finish;
+            end
+        end
 
         // ---- 1. every vector ---------------------------------------------
         check_vector("v0_box",    32'h000);

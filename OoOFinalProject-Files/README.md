@@ -9,18 +9,44 @@ The design, the verified arithmetic, open questions and the CDR schedule are in 
 Requires Verilator 5 (`brew install verilator`) and Python 3. Run from `OoOFinalProject-Files/`.
 
 ```bash
-make model           # reference model vs. golden vectors (all should be ok)
-make sim             # our testbench, async external memory
-make sim-sync        # same, cnn_ext_mem REGISTERED_READ=1
-make sim BRINGUP=4   # final readback checks pool2 (ACT_B) instead of RES; all layer writes still checked
-make sim-pe          # single-PE arithmetic and control checks
-make lint-pe         # strict standalone PE lint
-make sim-window      # row buffers and window-register checks
-make sim-tree        # reduction-tree arithmetic and pipeline checks
-make sim-array       # 75-multiplier array and channel-accumulation checks
+make model             # reference model vs. golden vectors (all should be ok)
+make sim               # tb_team on the full accelerator, async external memory
+make sim-sync          # same, cnn_ext_mem REGISTERED_READ=1
+make sim-stall         # same checks with random source stalls, both memory modes
+make sim BRINGUP=4     # final readback checks p2 (ACT_B) instead of RES; all layer streams still checked
+make sim-course-local  # the course tb_accelerator.sv, with local stand-ins for its unreleased files
+make sim-core          # the core's CSR program through a model of the backend CSR unit
+make wave VEC=v2_random  # one job: VCD in build/wave/ plus a per-phase cycle log
+make sim-pe            # single-PE arithmetic and control checks (used by FC)
+make sim-window        # row buffers and window-register checks
+make sim-tree          # reduction-tree arithmetic and pipeline checks
+make sim-array         # 75-multiplier array and channel-accumulation checks
+make sim-pool          # fused 2x2 pooling against golden a1->p1 and a2->p2
+make lint              # lint the top level
 ```
 
-The full accelerator still uses the three-PE convolution engine. The window generator, reduction tree, and 75-multiplier array have standalone tests; the new array is not yet connected to the full inference path.
+`python3 tools/wave_png.py build/wave/v2_random.vcd docs/figures` redraws the timing diagrams in `docs/figures/` from a `make wave` dump.
+
+## Results (75-PE design)
+
+One inference takes **1,932 cycles** from `activate` to `done` (the 3-PE prototype took 25,480), the same for every vector:
+
+| Phase | Cycles |
+|---|---|
+| Setup: config check, PARAM preload | 42 |
+| Conv1 weights (75) | 77 |
+| Conv1 stream + fused pool1 (784 pixels) | 795 |
+| Conv2 weights (225) | 227 |
+| Conv2 stream + fused pool2 (144 words, 3 lanes per window) | 283 |
+| p2 copy into ACT_B | 16 |
+| FC + argmax | 485 |
+| Engine handoffs, MAGIC | 7 |
+
+`tb_team` passes 24/24 checks in `sim`, `sim-sync` and `sim-stall`: all six course vectors; a1, p1, a2 and p2 checked as they are produced; a2/p2 readback in the course layout; repeated jobs; bad length, offset, MAGIC and version; error recovery; reset mid-job and mid-pooling; CSR fields changed mid-job; a one-cycle activate pulse; back-to-back debug reads over 24-bit words; and our own vectors in `tb/vectors_team/` (argmax ties, an unaligned image offset).
+
+## Memory layout
+
+ACT_A and ACT_B hold one 24-bit word per pixel, lane *c* = channel *c*, so HWC byte *b* is word *b*/3, lane *b*%3. Conv1 writes p1 to ACT_B (a1 is never stored). Conv2 writes a2 to ACT_A and buffers p2; after Conv2 drains, p2 is copied over ACT_B words 0-15 and FC reads it there. After a job, a2 is in ACT_A and p2 in ACT_B, where the course testbench checks them. The debug port keeps byte addressing: word = (*a* x 683) >> 11, exact for 0-2047, with ACT_B addresses masked to 9 bits first.
 
 ## Layout
 
@@ -28,25 +54,31 @@ The full accelerator still uses the three-PE convolution engine. The window gene
 |---|---|
 | `rtl/accelerator_top.sv` | Top level: ports required by the course testbench, internal memories, port routing |
 | `rtl/acc_controller.sv` | CSR handshake, config checks, PARAM preload, layer sequencing |
-| `rtl/acc_conv.sv` | Three output-channel PEs, weight preload and convolution address generation |
-| `rtl/acc_window.sv` | Conv1 row buffers and 5x5 window generator |
+| `rtl/acc_conv75.sv` | 75-PE convolution engine: weight load, source reads, Conv2 lane slicing, fused pooling, a2/p1/p2 writes |
+| `rtl/acc_window.sv` | Row buffers and 5x5 window generator (Conv1: 28x28 bytes; Conv2: 12x12 24-bit words) |
 | `rtl/acc_tree.sv` | Five-stage signed 25-product reduction tree |
-| `rtl/acc_conv_array.sv` | Standalone 75-multiplier array, three reduction trees, channel accumulation, bias and requantization |
-| `rtl/acc_pool_engine.sv` | Standalone unsigned 2x2 stride-2 max-pooling engine (3-PE prototype) |
-| `rtl/acc_pool.sv` | One fused max-pool lane for the 75-PE design (not yet instantiated) |
-| `rtl/acc_fc.sv` | Fully connected layer and signed argmax (one PE, about 485 cycles) |
+| `rtl/acc_conv_array.sv` | 75 multipliers, three reduction trees, channel accumulation, bias and requantization |
+| `rtl/acc_pool2x2.sv` | Raster-order 2x2 max pooling for three channels (row buffer plus `acc_pool` lanes) |
+| `rtl/acc_pool.sv` | One max-pool lane: running maximum with clear |
+| `rtl/acc_fc.sv` | Fully connected layer and signed argmax on packed p2 words (one PE, 485 cycles) |
+| `rtl/acc_conv.sv`, `rtl/acc_pool_engine.sv` | 3-PE prototype engines, kept for the `cdr-scaffold` fallback; not built into the top |
 | `rtl/pe/` | Bias-initialized MAC PE with shift, ReLU and saturation in one clamp |
 | `rtl/acc_ram.sv` | Block-RAM-style memory with a debug read port |
-| `rtl/acc_internal_pkg.sv` | Internal types and the requant function |
+| `rtl/acc_internal_pkg.sv` | Internal types, packed-word constants, byte-to-word helpers, requant |
 | `rtl/stubs/` | Stand-ins for course files the testbench needs but the repo does not ship yet |
 | `tb/tb_team.sv` | Our testbench (mirrors the course `tb_accelerator.sv` checks) |
 | `tb/tb_window.sv` | Window contents, valid timing, input pauses, restart and reset checks |
 | `tb/tb_tree.sv` | Reduction arithmetic, pipeline timing, channel flags and flush checks |
 | `tb/tb_conv_array.sv` | Conv1/Conv2 arithmetic, requantization, pipeline timing, input bubbles and flush checks |
-| `model/cnn_ref.py` | Bit-exact Python reference model: `check`, `gen`, `trace` |
+| `tb/tb_pool2x2.sv` | Fused pooling against golden p1/p2 with random input gaps |
+| `tb/tb_core_model.sv` | Core CSR program -> CSR unit model -> accelerator (integration progress) |
+| `tb/course_local/` | Local stand-ins for `acc_check.svh` and `cnn_golden_model` (course files not yet released) |
+| `tb/vectors_team/` | Our vectors: `fc_tie_3_7`, `fc_tie_8_9`, `rand_off_123` (made with `cnn_ref.py gen`) |
+| `model/cnn_ref.py` | Bit-exact Python reference model: `check`, `gen` (incl. `--fc-tie`), `trace` |
+| `tools/wave_png.py` | Timing diagrams from a `make wave` VCD |
 
 ## Engine contract
 
-Each integrated convolution, pooling and FC engine gets a one-cycle `start_i` pulse and pulses `done_o` when its last write is done. Every read port has exactly **one cycle of latency**: the address driven in cycle *t* returns data in cycle *t+1*. Configuration is stable for the whole job.
+Each engine (`acc_conv75`, `acc_fc`) gets a one-cycle `start_i` pulse and pulses `done_o` when its last write is done. Every read port has exactly **one cycle of latency**: the address driven in cycle *t* returns data in cycle *t+1*. Configuration is stable for the whole job.
 
-The window generator, reduction tree and convolution array use streaming valid signals rather than a done pulse. Their interfaces currently provide no output backpressure. For the array, bias and shift must remain stable for the layer, including pipeline drain; input-channel slices for each spatial position must arrive in order without interleaving other positions. A final input-channel slice sampled at edge *n* produces a valid output vector after edge *n+6*.
+Inside `acc_conv75`, the window generator, reduction tree, convolution array and pooling use streaming valid signals rather than a done pulse, with no output backpressure; a stall only stops new source reads. For the array, bias and shift must remain stable for the layer, including pipeline drain; input-channel slices for each spatial position must arrive in order without interleaving other positions. A final input-channel slice sampled at edge *n* produces a valid output vector after edge *n+6*.
