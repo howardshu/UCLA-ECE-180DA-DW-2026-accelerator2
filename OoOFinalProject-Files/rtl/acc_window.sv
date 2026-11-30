@@ -1,6 +1,9 @@
 // generate 5x5 window to send to PEs
+// Conv1: DATA_W=8, 28x28. Conv2: DATA_W=24 (three packed channels), 12x12.
 module acc_window #(
-    parameter int unsigned DATA_W = 8
+    parameter int unsigned DATA_W = 8,
+    parameter int unsigned IMG_W  = 28,
+    parameter int unsigned IMG_H  = 28
 ) (
     input  logic                  clk_i,
     input  logic                  rst_ni,
@@ -11,10 +14,11 @@ module acc_window #(
     output logic [DATA_W-1:0]     window_o [0:4][0:4],
     output logic                  window_valid_o
 );
-    localparam int unsigned IMG_W = 28;
-    localparam int unsigned IMG_H = 28;
+    if (IMG_W < 5 || IMG_H < 5 || IMG_W > 32 || IMG_H > 32) begin : g_bad_size
+        $error("acc_window: IMG_W and IMG_H must be 5..32");
+    end
 
-    // index 0 holds the newest value; index 27 holds the oldest.
+    // index 0 holds the newest value; index IMG_W-1 holds the oldest.
     logic [DATA_W-1:0] buffer_q [0:3][0:IMG_W-1];
 
     logic [4:0] x_q, y_q;

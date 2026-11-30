@@ -25,14 +25,17 @@ PKGS := $(COMMON)/accelerator_pkg.sv \
 IFS  := $(COMMON)/csr_accelerator_if.sv \
         $(call pick,cnn_mem_if.sv) \
         $(call pick,acc_debug_if.sv)
-RTL  := rtl/acc_ram.sv rtl/acc_controller.sv rtl/acc_conv.sv rtl/acc_pool.sv rtl/acc_pool_engine.sv \
+# 75-PE design. The 3-PE engines (acc_conv.sv, acc_pool_engine.sv) stay in
+# rtl/ for the cdr-scaffold fallback but are no longer built into the top.
+RTL  := rtl/acc_ram.sv rtl/acc_controller.sv rtl/acc_window.sv rtl/acc_tree.sv \
+        rtl/acc_conv_array.sv rtl/acc_pool.sv rtl/acc_pool2x2.sv rtl/acc_conv75.sv \
         rtl/acc_fc.sv rtl/accelerator_top.sv
 TB   := $(COMMON)/cnn_ext_mem.sv tb/tb_team.sv
 
 VFLAGS := --binary --timing -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY \
           -Wno-UNUSEDPARAM -Wno-IMPORTSTAR -Wno-VARHIDDEN
 
-.PHONY: model sim sim-sync sim-pe sim-window sim-tree sim-array lint lint-pe clean
+.PHONY: model sim sim-sync sim-pe sim-window sim-tree sim-array sim-pool lint lint-pe clean
 
 PE_RTL := rtl/pe/mac_unit.sv rtl/pe/accumulator.sv rtl/pe/pe_top.sv
 
@@ -96,3 +99,13 @@ sim-array:
 	    $(call pick,accelerator_cnn_pkg.sv) \
 	    rtl/acc_tree.sv rtl/acc_conv_array.sv tb/tb_conv_array.sv -o Vtb
 	$(BUILD)/array/Vtb $(ARRAY_ARGS)
+
+# Fused raster-order 2x2 pooling against golden a1->p1 and a2->p2
+# (optional: POOL_ARGS=+seed=123).
+sim-pool: $(COMMON)/accelerator_pkg.sv
+	@mkdir -p $(BUILD)/pool
+	verilator $(VFLAGS) --top-module tb_pool2x2 --Mdir $(BUILD)/pool \
+	    $(COMMON)/accelerator_pkg.sv \
+	    $(call pick,accelerator_cnn_pkg.sv) \
+	    rtl/acc_pool.sv rtl/acc_pool2x2.sv tb/tb_pool2x2.sv -o Vtb
+	$(BUILD)/pool/Vtb +vectors=$(VECTORS) $(POOL_ARGS)

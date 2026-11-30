@@ -5,17 +5,18 @@
 //   RES[10]  = index of the largest logit. The first (lowest-index) maximum
 //              wins: a team assumption until the course confirms the tie rule.
 //
-// p2 is in ACT_B[0..47] (uint8, flattened HWC, which is exactly the fc input
-// order). No shift and no ReLU on the logits. RES[11] (MAGIC) is left to the
-// controller, which writes it after done_o.
+// p2 is in ACT_B words 0..15: one 24-bit word per pooled pixel, lane c =
+// channel c, so flattened HWC index pix*3 + ch (the fc input order) is word
+// pix, lane ch. No shift and no ReLU on the logits. RES[11] (MAGIC) is left
+// to the controller, which writes it after done_o.
 //
 // Schedule. One PE, one MAC per cycle: WGT returns one byte per cycle, so more
 // PEs would not help. Reads for all ten neurons issue back to back (480
-// cycles). The input index is kept as (pix, ch) counters so a packed ACT_B can
-// later use pix as the word address and ch as the lane, with no divider.
+// cycles). The input index is kept as (pix, ch) counters: pix is the ACT_B
+// word address and ch the lane, so no divider is needed.
 //
-// Each read's control (first, last, neuron) travels through an RD_LAT-deep
-// pipe so it meets its returned data. pe_top's sum_o is the accumulator
+// Each read's control (first, last, neuron, lane) travels through an
+// RD_LAT-deep pipe so it meets its returned data. pe_top's sum_o is the accumulator
 // register, so a neuron's logit is valid only in the cycle after the edge that
 // accepts its 48th product. That cycle writes RES[wr_idx] and updates the
 // running argmax, while the PE already accepts the next neuron's first
@@ -39,9 +40,9 @@ module acc_fc
 
     input  acc_t                   cfg_bias_i [FC_O],
 
-    // Flattened p2 (ACT_B)
-    output logic [BYTE_ADDR_W-1:0] src_addr_o,
-    input  act_t                   src_rdata_i,
+    // p2 words (ACT_B)
+    output logic [ACT_B_WADDR_W-1:0] src_addr_o,
+    input  act_word_t                src_rdata_i,
 
     // Weights (WGT)
     output logic [WGT_ADDR_W-1:0]  wgt_addr_o,
@@ -69,6 +70,7 @@ module acc_fc
         logic       first;   // first product of a neuron: start from its bias
         logic       last;    // last product of a neuron
         logic [3:0] o;       // neuron index
+        logic [1:0] ch;      // lane of the returned word
     } md_t;
 
 
@@ -81,7 +83,7 @@ module acc_fc
     md_t        issue_md;
 
     assign idx        = 6'(pix_q) * 6'(N_CH) + 6'(ch_q);
-    assign src_addr_o = BYTE_ADDR_W'(idx);
+    assign src_addr_o = ACT_B_WADDR_W'(pix_q);
     assign wgt_addr_o = WGT_ADDR_W'(WGT_FC_BASE) + WGT_ADDR_W'(o_q) * WGT_ADDR_W'(FLAT)
                       + WGT_ADDR_W'(idx);
 
@@ -89,6 +91,7 @@ module acc_fc
     assign issue_md.first = (pix_q == '0) && (ch_q == '0);
     assign issue_md.last  = (pix_q == 4'(N_PIX - 1)) && (ch_q == 2'(N_CH - 1));
     assign issue_md.o     = o_q;
+    assign issue_md.ch    = ch_q;
 
     always_ff @(posedge clk_i or negedge rst_ni) begin
         if (!rst_ni) begin
@@ -121,6 +124,7 @@ module acc_fc
     // ----- Return stage: control delayed by the read latency -----
     md_t md_q [RD_LAT];
     md_t ret;
+    act_t src_act;          // the returned word's lane for this product
 
     always_ff @(posedge clk_i or negedge rst_ni) begin
         if (!rst_ni) begin
@@ -131,7 +135,8 @@ module acc_fc
         end
     end
 
-    assign ret = md_q[RD_LAT-1];
+    assign ret     = md_q[RD_LAT-1];
+    assign src_act = src_rdata_i[8*ret.ch +: 8];
 
 
     // ----- MAC -----
@@ -146,7 +151,7 @@ module acc_fc
         .clear_i     (1'b0),
         .valid_i     (ret.valid),
         .first_mac_i (ret.first),
-        .act_i       (src_rdata_i),
+        .act_i       (src_act),
         .wgt_i       (wgt_rdata_i),
         .bias_i      (cfg_bias_i[ret.o]),
         .shift_i     ('0),

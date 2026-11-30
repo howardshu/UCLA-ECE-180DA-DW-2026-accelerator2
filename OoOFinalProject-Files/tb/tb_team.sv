@@ -7,9 +7,10 @@
 // vector directories.
 //
 //   +vectors=<dir>   course tb/vectors directory (required)
-//   +bringup=N       replace the final RES readback with a debug readback of
-//                    layer N: 1=a1 (ACT_A), 2=p1 (ACT_B), 3=a2 (ACT_A),
-//                    4=p2 (ACT_B). All four layer write streams are still
+//   +bringup=N       replace the final RES readback with a check of layer N:
+//                    1=a1 and 2=p1 (stream checks; a1 is never stored and p1
+//                    is overwritten by p2), 3=a2 (ACT_A readback), 4=p2
+//                    (ACT_B readback). All four layer streams are still
 //                    checked during every job. Default: full checks.
 //   -GSYNC=1         run cnn_ext_mem with REGISTERED_READ=1
 // ===========================================================================
@@ -57,36 +58,73 @@ module tb_team #(
     logic [7:0]  gold_p2 [P2_ELEMS];
     logic [31:0] gold_res [RES_WORDS];
 
-    // Check each layer's writes before the following layer reuses its buffer.
-    // Also verify address order/count, catching missing or duplicate outputs.
+    // Check every layer's output as it is produced, in raster order, and
+    // verify the count, catching missing or duplicate outputs. Values are
+    // compared in byte (HWC) space against the golden files, so a packing bug
+    // cannot hide in both the RTL and the testbench.
+    //   stage 0: a1 at the conv array output during conv1 (a1 is never stored)
+    //   stage 1: p1 words written to ACT_B during conv1
+    //   stage 2: a2 words written to ACT_A during conv2
+    //   stage 3: p2 words copied into ACT_B at the end of conv2
+    // The four checks are independent: several can fire in the same cycle.
+`define DUT_LAYER   dut.layer
+`define RQ_VALID    dut.conv_rq_valid
+`define RQ_DATA     dut.conv_rq_data
+`define ACTA_WE     dut.act_a_we
+`define ACTA_ADDR   dut.act_a_addr
+`define ACTA_WDATA  dut.act_a_wdata
+`define ACTB_WE     dut.act_b_we
+`define ACTB_ADDR   dut.act_b_addr
+`define ACTB_WDATA  dut.act_b_wdata
+
     int stage_errors [4];
-    int stage_writes [4];
-    always @(posedge clk) begin : monitor_datapath
-        int n, addr, count;
-        logic [7:0] got, exp;
-        if (rst_n) begin
-            n = -1; addr = 0; got = 0; exp = 0; count = 0;
-            if (dut.conv_dst_we) begin
-                n = dut.layer == acc_internal_pkg::L_CONV1 ? 0 : 2;
-                addr = int'(dut.conv_dst_addr);
-                got = dut.conv_dst_wdata;
-                count = n == 0 ? A1_ELEMS : A2_ELEMS;
-                if (addr < count) exp = n == 0 ? gold_a1[addr] : gold_a2[addr];
-            end else if (dut.pool_dst_we) begin
-                n = dut.layer == acc_internal_pkg::L_POOL1 ? 1 : 3;
-                addr = int'(dut.pool_dst_addr);
-                got = dut.pool_dst_wdata;
-                count = n == 1 ? P1_ELEMS : P2_ELEMS;
-                if (addr < count) exp = n == 1 ? gold_p1[addr] : gold_p2[addr];
+    int stage_writes [4];   // elements (bytes) seen so far
+
+    function automatic logic [7:0] gold(input int n, input int i);
+        case (n)
+            0: return i < A1_ELEMS ? gold_a1[i] : 8'hxx;
+            1: return i < P1_ELEMS ? gold_p1[i] : 8'hxx;
+            2: return i < A2_ELEMS ? gold_a2[i] : 8'hxx;
+            default: return i < P2_ELEMS ? gold_p2[i] : 8'hxx;
+        endcase
+    endfunction
+
+    // One output pixel: three channel bytes at element base, in order.
+    function automatic void check_pixel(input int n, input int word,
+                                        input logic [7:0] got [3]);
+        int base;
+        logic [7:0] exp;
+        base = word * 3;
+        for (int c = 0; c < 3; c++) begin
+            exp = gold(n, base + c);
+            if (base != stage_writes[n] || got[c] !== exp) begin
+                if (stage_errors[n] < 4)
+                    $display("      layer %0d mismatch word=%0d lane=%0d (expected word %0d) got=%0d expected=%0d",
+                             n+1, word, c, stage_writes[n]/3, got[c], exp);
+                stage_errors[n]++;
             end
-            if (n >= 0) begin
-                if (addr >= count || addr != stage_writes[n] || got !== exp) begin
-                    if (stage_errors[n] < 4)
-                        $display("      layer %0d write mismatch addr=%0d got=%0d expected=%0d",
-                                 n+1, addr, got, exp);
-                    stage_errors[n]++;
-                end
-                stage_writes[n]++;
+        end
+        stage_writes[n] += 3;
+    endfunction
+
+    always @(posedge clk) begin : monitor_datapath
+        logic [7:0] px [3];
+        if (rst_n) begin
+            if (`RQ_VALID && `DUT_LAYER == acc_internal_pkg::L_CONV1) begin
+                for (int c = 0; c < 3; c++) px[c] = `RQ_DATA[c];
+                check_pixel(0, stage_writes[0] / 3, px);
+            end
+            if (`ACTB_WE && `DUT_LAYER == acc_internal_pkg::L_CONV1) begin
+                for (int c = 0; c < 3; c++) px[c] = `ACTB_WDATA[8*c +: 8];
+                check_pixel(1, int'(`ACTB_ADDR), px);
+            end
+            if (`ACTA_WE && `DUT_LAYER == acc_internal_pkg::L_CONV2) begin
+                for (int c = 0; c < 3; c++) px[c] = `ACTA_WDATA[8*c +: 8];
+                check_pixel(2, int'(`ACTA_ADDR), px);
+            end
+            if (`ACTB_WE && `DUT_LAYER == acc_internal_pkg::L_CONV2) begin
+                for (int c = 0; c < 3; c++) px[c] = `ACTB_WDATA[8*c +: 8];
+                check_pixel(3, int'(`ACTB_ADDR), px);
             end
         end
     end
@@ -324,7 +362,7 @@ module tb_team #(
         else              check_res(e2);
         report("recovers from mid-job reset", e + herrs + e2);
 
-        // Reset with a pooling window in flight, then verify a fresh job.
+        // Reset while fused pooling is writing p1, then verify a fresh job.
         load_vector("v2_random");
         @(negedge clk);
         csr_if.memory_location = 0;
@@ -333,13 +371,13 @@ module tb_team #(
         begin
             int guard;
             guard = 0;
-            while (!dut.pool_dst_we && guard < 100_000) begin
+            while (!`ACTB_WE && guard < 100_000) begin
                 @(negedge clk); guard++;
             end
-            if (!dut.pool_dst_we) $fatal(1,"Pooling did not start before reset test");
+            if (!`ACTB_WE) $fatal(1,"Pooling did not start before reset test");
         end
         do_reset();
-        e = (csr_if.done || csr_if.error || dut_busy || dut.conv_dst_we || dut.pool_dst_we) ? 1 : 0;
+        e = (csr_if.done || csr_if.error || dut_busy || `ACTA_WE || `ACTB_WE) ? 1 : 0;
         run_job(0, IMG_PIXELS, cyc, err, herrs);
         check_layer(4, e2);
         report("recovers from reset during pooling", e + herrs + e2 + (err ? 1 : 0));
