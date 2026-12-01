@@ -14,6 +14,9 @@ COMMON      := $(COURSE)/common
 VECTORS     := $(abspath $(COURSE)/tb/vectors)
 BUILD       := build
 BRINGUP     ?= 0
+# Our extra vectors (argmax ties, unaligned offset), passed to every tb_team run.
+TEAM_VECTORS := $(abspath tb/vectors_team)
+STALL_SEED   ?= 44257
 
 # Files the course testbench references but the course repo does not ship
 # yet. Use the official copy as soon as it appears, else our stand-in.
@@ -31,13 +34,26 @@ RTL  := rtl/acc_ram.sv rtl/acc_controller.sv rtl/acc_window.sv rtl/acc_tree.sv \
         rtl/acc_conv_array.sv rtl/acc_pool.sv rtl/acc_pool2x2.sv rtl/acc_conv75.sv \
         rtl/acc_fc.sv rtl/accelerator_top.sv
 TB   := $(COMMON)/cnn_ext_mem.sv tb/tb_team.sv
+PE_RTL := rtl/pe/mac_unit.sv rtl/pe/accumulator.sv rtl/pe/pe_top.sv
+# Everything accelerator_top needs, for every full-design build.
+DUT_SRCS := $(PKGS) $(IFS) $(PE_RTL) $(RTL)
 
 VFLAGS := --binary --timing -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY \
           -Wno-UNUSEDPARAM -Wno-IMPORTSTAR -Wno-VARHIDDEN
 
-.PHONY: model sim sim-sync sim-stall sim-course-local sim-core wave sim-pe sim-window sim-tree sim-array sim-pool lint lint-pe clean
+# A vector's image offset, from its summary.txt (0 if none): $(VEC_OFFSET) <dir>
+VEC_OFFSET = python3 -c 'import sys; sys.path.insert(0,"model"); from cnn_ref import vector_offset; print(vector_offset(sys.argv[1]))'
 
-PE_RTL := rtl/pe/mac_unit.sv rtl/pe/accumulator.sv rtl/pe/pe_top.sv
+# Build and run tb_team: $(call tb_team,<build dir>,<verilator flags>,<plusargs>)
+define tb_team
+	@mkdir -p $(BUILD)/$(1)
+	verilator $(VFLAGS) --top-module tb_team $(2) --Mdir $(BUILD)/$(1) \
+	    $(DUT_SRCS) $(TB) -o Vtb
+	$(BUILD)/$(1)/Vtb +vectors=$(VECTORS) $(3)
+endef
+TEAM_ARGS = +team_vectors=$(TEAM_VECTORS) +bringup=$(BRINGUP)
+
+.PHONY: model sim sim-sync sim-stall sim-course-local sim-core wave sim-pe sim-window sim-tree sim-array sim-pool lint lint-pe clean
 
 lint-pe:
 	verilator --lint-only -Wall --top-module pe_top $(PE_RTL)
@@ -54,7 +70,7 @@ sim-pe:
 	verilator $(VFLAGS) --top-module tb_pe --Mdir $(BUILD)/pe \
 	    $(PE_RTL) tb/tb_pe.sv -o Vtb
 	@for dir in $(VECTORS)/*/; do \
-	    offset=$$(python3 -c 'import sys; sys.path.insert(0,"model"); from cnn_ref import vector_offset; print(vector_offset(sys.argv[1]))' "$$dir"); \
+	    offset=$$($(VEC_OFFSET) "$$dir"); \
 	    $(BUILD)/pe/Vtb +vector="$$dir" +offset="$$offset" || exit $$?; \
 	done
 
@@ -65,30 +81,15 @@ model: $(COMMON)/accelerator_pkg.sv
 	python3 -I model/cnn_ref.py check $(VECTORS)/*/
 
 sim: $(COMMON)/accelerator_pkg.sv
-	@mkdir -p $(BUILD)/async
-	verilator $(VFLAGS) --top-module tb_team -GSYNC=0 --Mdir $(BUILD)/async \
-	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(TB) -o Vtb
-	$(BUILD)/async/Vtb +vectors=$(VECTORS) +team_vectors=$(TEAM_VECTORS) +bringup=$(BRINGUP)
+	$(call tb_team,async,-GSYNC=0,$(TEAM_ARGS))
 
-# Our extra vectors (argmax ties, unaligned offset), passed to every tb_team run.
-TEAM_VECTORS := $(abspath tb/vectors_team)
-STALL_SEED   ?= 44257
+sim-sync: $(COMMON)/accelerator_pkg.sv
+	$(call tb_team,sync,-GSYNC=1,$(TEAM_ARGS))
 
 # Pseudo-random stalls inside the conv engine, both memory modes.
 sim-stall: $(COMMON)/accelerator_pkg.sv
-	@mkdir -p $(BUILD)/stall_async $(BUILD)/stall_sync
-	verilator $(VFLAGS) --top-module tb_team -GSYNC=0 -GSTALL_SEED=$(STALL_SEED) --Mdir $(BUILD)/stall_async \
-	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(TB) -o Vtb
-	$(BUILD)/stall_async/Vtb +vectors=$(VECTORS) +team_vectors=$(TEAM_VECTORS) +bringup=$(BRINGUP)
-	verilator $(VFLAGS) --top-module tb_team -GSYNC=1 -GSTALL_SEED=$(STALL_SEED) --Mdir $(BUILD)/stall_sync \
-	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(TB) -o Vtb
-	$(BUILD)/stall_sync/Vtb +vectors=$(VECTORS) +team_vectors=$(TEAM_VECTORS) +bringup=$(BRINGUP)
-
-sim-sync: $(COMMON)/accelerator_pkg.sv
-	@mkdir -p $(BUILD)/sync
-	verilator $(VFLAGS) --top-module tb_team -GSYNC=1 --Mdir $(BUILD)/sync \
-	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(TB) -o Vtb
-	$(BUILD)/sync/Vtb +vectors=$(VECTORS) +team_vectors=$(TEAM_VECTORS) +bringup=$(BRINGUP)
+	$(call tb_team,stall_async,-GSYNC=0 -GSTALL_SEED=$(STALL_SEED),$(TEAM_ARGS))
+	$(call tb_team,stall_sync,-GSYNC=1 -GSTALL_SEED=$(STALL_SEED),$(TEAM_ARGS))
 
 # The course testbench (tb/tb_accelerator.sv, unmodified) with local stand-ins
 # for the two files the course has not released: tb/course_local/acc_check.svh
@@ -99,7 +100,7 @@ sim-sync: $(COMMON)/accelerator_pkg.sv
 sim-course-local: $(COMMON)/accelerator_pkg.sv
 	@mkdir -p $(BUILD)/course
 	verilator $(VFLAGS) --top-module tb_accelerator --Mdir $(BUILD)/course -Itb/course_local \
-	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(COMMON)/cnn_ext_mem.sv \
+	    $(DUT_SRCS) $(COMMON)/cnn_ext_mem.sv \
 	    tb/course_local/cnn_golden_model.sv tb/tb_accelerator.sv -o Vtb
 	cd tb && ../$(BUILD)/course/Vtb > ../$(BUILD)/course/run.log; rc=$$?; \
 	    cat ../$(BUILD)/course/run.log; \
@@ -110,22 +111,19 @@ sim-course-local: $(COMMON)/accelerator_pkg.sv
 sim-core: $(COMMON)/accelerator_pkg.sv
 	@mkdir -p $(BUILD)/core
 	verilator $(VFLAGS) -Wno-MULTIDRIVEN --top-module tb_core_model --Mdir $(BUILD)/core \
-	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(COMMON)/cnn_ext_mem.sv tb/tb_core_model.sv -o Vtb
+	    $(DUT_SRCS) $(COMMON)/cnn_ext_mem.sv tb/tb_core_model.sv -o Vtb
 	$(BUILD)/core/Vtb +vectors=$(VECTORS)
 
 # One job with a VCD for the waveform viewer, plus its per-phase cycle log.
 # make wave VEC=v2_random  ->  build/wave/<VEC>.vcd
 VEC ?= v2_random
 wave: $(COMMON)/accelerator_pkg.sv
-	@mkdir -p $(BUILD)/wave
-	verilator $(VFLAGS) --trace --trace-structs --top-module tb_team -GSYNC=0 --Mdir $(BUILD)/wave \
-	    $(PKGS) $(IFS) $(PE_RTL) $(RTL) $(TB) -o Vtb
-	$(BUILD)/wave/Vtb +vectors=$(VECTORS) +only=$(VEC) +phases +trace=$(abspath $(BUILD))/wave/$(VEC).vcd
+	$(call tb_team,wave,--trace --trace-structs -GSYNC=0,+only=$(VEC) +offset=$$($(VEC_OFFSET) $(VECTORS)/$(VEC)) +phases +trace=$(abspath $(BUILD))/wave/$(VEC).vcd)
 	@echo "wrote $(BUILD)/wave/$(VEC).vcd"
 
 lint: $(COMMON)/accelerator_pkg.sv
 	verilator --lint-only -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-IMPORTSTAR \
-	    -Wno-UNUSEDPARAM --top-module accelerator_top $(PKGS) $(IFS) $(PE_RTL) $(RTL)
+	    -Wno-UNUSEDPARAM --top-module accelerator_top $(DUT_SRCS)
 
 clean:
 	rm -rf $(BUILD)
@@ -137,8 +135,7 @@ sim-tree:
 	    rtl/acc_tree.sv tb/tb_tree.sv -o Vtb
 	$(BUILD)/tree/Vtb $(TREE_ARGS)
 
-# Standalone array; not yet connected to accelerator_top.
-# Optional: ARRAY_ARGS=+seed=123.
+# Standalone 75-multiplier array (optional: ARRAY_ARGS=+seed=123).
 sim-array:
 	@mkdir -p $(BUILD)/array
 	verilator $(VFLAGS) --top-module tb_conv_array --Mdir $(BUILD)/array \

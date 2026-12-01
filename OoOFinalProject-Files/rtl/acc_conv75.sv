@@ -74,6 +74,7 @@ module acc_conv75
     localparam int unsigned NC  = C1_OC;             // 3 input channels (conv2)
     localparam int unsigned N_P1 = P1_H * P1_W;      // 144 pooled conv1 pixels
     localparam int unsigned N_P2 = P2_H * P2_W;      //  16 pooled conv2 pixels
+    localparam int unsigned N_A2 = A2_H * A2_W;      //  64 a2 pixels
 
     if (C2_K != C1_K || C2_OC != C1_OC || IMG_C != 1 || ACT_LANES != NC) begin : g_bad_cfg
         $error("acc_conv75: built for 5x5 kernels, 3 channels and 1-channel input");
@@ -86,20 +87,23 @@ module acc_conv75
     logic [8:0] n_w;     // weights for this layer
     logic [7:0] n_pool;  // pooled pixels for this layer
     logic [4:0] in_w;    // input width
-    assign n_in   = conv2_i ? 10'(P1_H * P1_W) : 10'(IMG_PIXELS);
+    logic [1:0] last_c;  // last input channel: 2 for conv2, 0 for conv1
+    assign n_in   = conv2_i ? 10'(N_P1)        : 10'(IMG_PIXELS);
     assign n_w    = conv2_i ? 9'(C2_W_COUNT)   : 9'(C1_W_COUNT);
     assign n_pool = conv2_i ? 8'(N_P2)         : 8'(N_P1);
     assign in_w   = conv2_i ? 5'(P1_W)         : 5'(IMG_W);
+    assign last_c = conv2_i ? 2'(NC - 1)       : 2'd0;
 
 
     // ----- LOAD: weights into local registers -----
+    // Weights are read in WGT order [o][r][s][c], one per cycle. Each returns
+    // one cycle after its read, and the [o][r][s][c] counters advance as it
+    // does, so they always address the register the returning weight belongs in.
     wgt_t       w_q [NO][K][K][NC];
     logic [8:0] ld_cnt;
     logic [1:0] ld_o, ld_c;
     logic [2:0] ld_r, ld_s;
     logic       ld_ret_q;
-    logic [1:0] ld_ret_o, ld_ret_c;
-    logic [2:0] ld_ret_r, ld_ret_s;
     logic       ld_issue;
 
     assign ld_issue   = (state_q == S_LOAD) && (ld_cnt < n_w);
@@ -107,7 +111,7 @@ module acc_conv75
                       + WGT_ADDR_W'(ld_cnt);
 
     always_ff @(posedge clk_i) begin
-        if (ld_ret_q) w_q[ld_ret_o][ld_ret_r][ld_ret_s][ld_ret_c] <= wgt_rdata_i;
+        if (ld_ret_q) w_q[ld_o][ld_r][ld_s][ld_c] <= wgt_rdata_i;
     end
 
 
@@ -122,8 +126,8 @@ module acc_conv75
 
 
     // ----- Windows: conv1 bytes, conv2 packed words -----
-    act_t      win1 [0:4][0:4];
-    act_word_t win2 [0:4][0:4];
+    act_t      win1 [K][K];
+    act_word_t win2 [K][K];
     logic      win1_valid, win2_valid;
 
     acc_window #(.DATA_W(8), .IMG_W(IMG_W), .IMG_H(IMG_H)) u_win1 (
@@ -171,22 +175,24 @@ module acc_conv75
 
 
     // ----- Array -----
-    act_t arr_win [0:4][0:4];
-    wgt_t arr_w   [0:2][0:4][0:4];
+    act_t arr_win [K][K];
+    wgt_t arr_w   [NO][K][K];
     logic arr_valid, arr_first, arr_last;
-    act_t arr_res [0:2];
+    act_t arr_res [NO];
     logic arr_res_valid;
 
+    // lane stays 0 throughout conv1 (start_i clears the slicer and u_win2
+    // never fires), so conv1 sends one slice that is both first and last.
     assign arr_valid = conv2_i ? (win2_valid || slice_busy_q) : win1_valid;
-    assign arr_first = conv2_i ? (lane == 2'd0)       : 1'b1;
-    assign arr_last  = conv2_i ? (lane == 2'(NC - 1)) : 1'b1;
+    assign arr_first = (lane == 2'd0);
+    assign arr_last  = (lane == last_c);
 
     always_comb begin
-        for (int r = 0; r < 5; r++) begin
-            for (int s = 0; s < 5; s++) begin
+        for (int r = 0; r < K; r++) begin
+            for (int s = 0; s < K; s++) begin
                 arr_win[r][s] = conv2_i ? win2[r][s][8*lane +: 8] : win1[r][s];
-                for (int o = 0; o < 3; o++) begin
-                    arr_w[o][r][s] = w_q[o][r][s][conv2_i ? lane : 2'd0];
+                for (int o = 0; o < NO; o++) begin
+                    arr_w[o][r][s] = w_q[o][r][s][lane];
                 end
             end
         end
@@ -215,7 +221,7 @@ module acc_conv75
     logic                          pool1_valid, pool2_valid;
     logic [$clog2(N_P1)-1:0]       pool1_word;
     logic [$clog2(N_P2)-1:0]       pool2_word;
-    logic [23:0]                   pool1_data, pool2_data;
+    act_word_t                     pool1_data, pool2_data;
 
     acc_pool2x2 #(.OUT_W(A1_W), .OUT_H(A1_H)) u_pool1 (
         .clk_i        (clk_i),
@@ -241,17 +247,17 @@ module acc_conv75
 
     act_word_t p2_q [N_P2];
     always_ff @(posedge clk_i) begin
-        if (pool2_valid) p2_q[pool2_word] <= ACT_WORD_W'(pool2_data);
+        if (pool2_valid) p2_q[pool2_word] <= pool2_data;
     end
 
 
     // ----- Memory outputs -----
-    logic [9:0] out_cnt;     // array outputs so far (raster order)
-    logic [7:0] pool_cnt;    // pooled pixels so far
-    logic [3:0] copy_idx;
+    logic [$clog2(N_A2)-1:0] a2_cnt;    // a2 words written so far (raster order)
+    logic [7:0]              pool_cnt;  // pooled pixels so far
+    logic [3:0]              copy_idx;
 
     assign acta_we_o    = arr_res_valid && conv2_i;
-    assign acta_addr_o  = ACT_A_WADDR_W'(out_cnt);
+    assign acta_addr_o  = ACT_A_WADDR_W'(a2_cnt);
     assign acta_wdata_o = {arr_res[2], arr_res[1], arr_res[0]};
 
     always_comb begin
@@ -266,7 +272,7 @@ module acc_conv75
         end else begin
             actb_we_o    = pool1_valid;
             actb_addr_o  = ACT_B_WADDR_W'(pool1_word);
-            actb_wdata_o = ACT_WORD_W'(pool1_data);
+            actb_wdata_o = pool1_data;
         end
     end
 
@@ -279,13 +285,12 @@ module acc_conv75
             ld_cnt      <= '0;
             {ld_o, ld_r, ld_s, ld_c} <= '0;
             ld_ret_q    <= 1'b0;
-            {ld_ret_o, ld_ret_r, ld_ret_s, ld_ret_c} <= '0;
             src_cnt     <= '0;
             in_x        <= '0;
             in_y        <= '0;
             bubble_q    <= '0;
             src_valid_q <= 1'b0;
-            out_cnt     <= '0;
+            a2_cnt      <= '0;
             pool_cnt    <= '0;
             copy_idx    <= '0;
         end else begin
@@ -301,18 +306,15 @@ module acc_conv75
                 in_x     <= '0;
                 in_y     <= '0;
                 bubble_q <= '0;
-                out_cnt  <= '0;
+                a2_cnt   <= '0;
                 pool_cnt <= '0;
                 copy_idx <= '0;
             end else begin
-                // weights: issue in [o][r][s][c] order, store on return
-                if (ld_issue) begin
-                    ld_cnt   <= ld_cnt + 1'b1;
-                    ld_ret_o <= ld_o;
-                    ld_ret_r <= ld_r;
-                    ld_ret_s <= ld_s;
-                    ld_ret_c <= ld_c;
-                    if (!conv2_i || ld_c == 2'(NC - 1)) begin
+                // weights: count reads as they issue; step [o][r][s][c] as
+                // each weight returns and is stored
+                if (ld_issue) ld_cnt <= ld_cnt + 1'b1;
+                if (ld_ret_q) begin
+                    if (ld_c == last_c) begin
                         ld_c <= '0;
                         if (ld_s == 3'(K - 1)) begin
                             ld_s <= '0;
@@ -335,8 +337,8 @@ module acc_conv75
                 if (bubble_q != '0) bubble_q <= bubble_q - 1'b1;
                 if (issue) begin
                     src_cnt <= src_cnt + 1'b1;
-                    if (conv2_i && in_x >= 5'(K - 1) && in_y >= 5'(K - 1))
-                        bubble_q <= 2'(NC - 1);
+                    if (in_x >= 5'(K - 1) && in_y >= 5'(K - 1))
+                        bubble_q <= last_c;
                     if (in_x == in_w - 1'b1) begin
                         in_x <= '0;
                         in_y <= in_y + 1'b1;
@@ -345,7 +347,7 @@ module acc_conv75
                     end
                 end
 
-                if (arr_res_valid)              out_cnt  <= out_cnt + 1'b1;
+                if (acta_we_o)                  a2_cnt   <= a2_cnt + 1'b1;
                 if (pool1_valid || pool2_valid) pool_cnt <= pool_cnt + 1'b1;
 
                 unique case (state_q)

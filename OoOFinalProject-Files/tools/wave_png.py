@@ -8,6 +8,7 @@ in the trace (for example the first conv2 window), so the figures follow the
 design if its timing changes. Times are shown in clock cycles from activate.
 """
 import os
+import re
 import sys
 
 import matplotlib
@@ -18,9 +19,36 @@ T = 'tb_team.'
 D = 'tb_team.dut.'
 C = 'tb_team.dut.u_conv.'
 
-LAYER = {0: 'NONE', 1: 'CONV1', 3: 'CONV2', 5: 'FC'}
-CSTATE = {0: 'IDLE', 1: 'LOAD', 2: 'RUN', 3: 'COPY'}
-SEL = {0: 'IMG', 1: 'WGT', 2: 'PARAM', 3: 'RES', 4: 'ACT_A', 5: 'ACT_B'}
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+
+
+# ----- enum encodings, read from the RTL so the figures follow it -----------
+def sv_enum(path, name, prefix):
+    """{value: label} for `typedef enum ... {...} <name>;` in an SV file,
+    with `prefix` dropped from each label (L_CONV1 -> CONV1)."""
+    with open(os.path.join(ROOT, path)) as f:
+        text = re.sub(r'//[^\n]*', '', f.read())
+    m = re.search(r'typedef\s+enum[^{]*\{([^}]*)\}\s*' + name + r'\s*;', text)
+    if not m:
+        raise SystemExit(f'enum {name} not found in {path}')
+    table, value = {}, 0
+    for item in m.group(1).split(','):
+        label, _, lit = (s.strip() for s in item.partition('='))
+        if lit:   # 3'd4, 'h1f, or 7
+            base, digits = re.fullmatch(r"(?:\d*'([dhbo]))?([0-9a-fA-F_]+)", lit).groups()
+            value = int(digits.replace('_', ''), {'h': 16, 'b': 2, 'o': 8}.get(base, 10))
+        table[value] = label[len(prefix):] if label.startswith(prefix) else label
+        value += 1
+    return table
+
+
+LAYER = sv_enum('rtl/acc_internal_pkg.sv', 'layer_e', 'L_')
+CSTATE = sv_enum('rtl/acc_conv75.sv', 'state_e', 'S_')
+SEL = sv_enum('common/accelerator_pkg.sv', 'mem_sel_e', 'MEM_')
+
+
+def code(table, label):
+    return next(v for v, name in table.items() if name == label)
 
 
 # ----- VCD reading -----------------------------------------------------------
@@ -149,6 +177,9 @@ def main():
     hx = lambda v: f'{v:x}'                       # noqa: E731
     s32 = lambda v: str(v - (1 << 32) if v >> 31 else v)  # noqa: E731
     w24 = lambda v: f'{v >> 16:02x}{(v >> 8) & 255:02x}{v & 255:02x}'  # noqa: E731  c2 c1 c0
+    layer = lambda v: LAYER.get(v, str(v))        # noqa: E731
+    cstate = lambda v: CSTATE.get(v, str(v))      # noqa: E731
+    sel = lambda v: SEL.get(v, str(v))            # noqa: E731
 
     names = {
         'clk': T + 'clk',
@@ -166,7 +197,7 @@ def main():
         'fcwr': D + 'u_fc.wr_pending', 'rwe': D + 'res_we', 'raddr': D + 'res_addr',
         'rwd': D + 'res_wdata',
         'dsel': T + 'acc_dbg.sel', 'daddr': T + 'acc_dbg.addr', 'drd': T + 'acc_dbg.rdata',
-        'alane': D + 'dbg_a_lane_q',
+        'lane_q': D + 'dbg_lane_q',
     }
     sig = read_vcd(vcd, set(names.values()))
     g = {k: sig[v] for k, v in names.items()}
@@ -175,14 +206,13 @@ def main():
     period = clk_rises[1] - clk_rises[0]
     t_act = first_time(g['act'], lambda v: v == 1)
     t_done_fall = [t for t, v in g['done'] if v == 0 and t > t_act][-1]
-    t_conv1_run = first_time(g['cstate'], lambda v: v == 2, t_act)
     t_p1 = first_time(g['p1v'], lambda v: v == 1, t_act)
-    t_conv2 = first_time(g['layer'], lambda v: v == 3, t_act)
+    t_conv2 = first_time(g['layer'], lambda v: v == code(LAYER, 'CONV2'), t_act)
     t_w2 = first_time(g['w2v'], lambda v: v == 1, t_conv2)
-    t_copy = first_time(g['cstate'], lambda v: v == 3, t_conv2)
-    t_fc = first_time(g['layer'], lambda v: v == 5, t_act)
+    t_copy = first_time(g['cstate'], lambda v: v == code(CSTATE, 'COPY'), t_conv2)
+    t_fc = first_time(g['layer'], lambda v: v == code(LAYER, 'FC'), t_act)
     t_end = first_time(g['done'], lambda v: v == 1, t_act)
-    t_dbg = first_time(g['dsel'], lambda v: v == 4, t_end)
+    t_dbg = first_time(g['dsel'], lambda v: v == code(SEL, 'ACT_A'), t_end)
     P = period
 
     views = [
@@ -191,8 +221,8 @@ def main():
              window=(t_act - 10 * P, t_done_fall + 10 * P), width=12,
              signals=[('activate', names['act']), ('done', names['done']),
                       ('error', names['err']), ('busy', names['busy']),
-                      ('layer', names['layer'], lambda v: LAYER.get(v, str(v))),
-                      ('conv state', names['cstate'], lambda v: CSTATE.get(v, str(v))),
+                      ('layer', names['layer'], layer),
+                      ('conv state', names['cstate'], cstate),
                       ('start', names['start']), ('engine_done', names['edone'])]),
         dict(file='wave_conv1_stream.png',
              title='Conv1: one IMG byte per cycle -> window -> 75-multiplier array -> fused pool -> p1 word to ACT_B',
@@ -215,23 +245,23 @@ def main():
         dict(file='wave_p2_copy_fc.png',
              title='End of Conv2: 16 p2 words copied into ACT_B, then FC starts',
              window=(t_copy - 4 * P, t_fc + 12 * P), width=12,
-             signals=[('conv state', names['cstate'], lambda v: CSTATE.get(v, str(v))),
+             signals=[('conv state', names['cstate'], cstate),
                       ('copy idx', names['copy'], dec), ('ACT_B we', names['bwe']),
                       ('ACT_B word', names['baddr'], dec), ('ACT_B data', names['bwd'], w24),
-                      ('layer', names['layer'], lambda v: LAYER.get(v, str(v))),
+                      ('layer', names['layer'], layer),
                       ('engine_done', names['edone'])]),
         dict(file='wave_fc_argmax.png',
              title='FC: each logit is written to RES as its 48th MAC completes; RES[10] = argmax, then MAGIC',
              window=(t_end - 14 * P, t_end + 3 * P), width=12,
-             signals=[('layer', names['layer'], lambda v: LAYER.get(v, str(v))),
+             signals=[('layer', names['layer'], layer),
                       ('logit ready', names['fcwr']), ('RES we', names['rwe']),
                       ('RES addr', names['raddr'], dec), ('RES data', names['rwd'], s32),
                       ('done', names['done'])]),
         dict(file='wave_debug_read.png',
              title='Debug port: byte address -> 24-bit word + lane, one cycle of latency (ACT_A byte 4 = word 1, lane 1)',
              window=(t_dbg - 2 * P, t_dbg + 5 * P), width=10,
-             signals=[('dbg sel', names['dsel'], lambda v: SEL.get(v, str(v))),
-                      ('dbg addr', names['daddr'], dec), ('ACT_A lane (reg)', names['alane'], dec),
+             signals=[('dbg sel', names['dsel'], sel),
+                      ('dbg addr', names['daddr'], dec), ('lane (reg)', names['lane_q'], dec),
                       ('dbg rdata', names['drd'], hx)]),
     ]
     for v in views:

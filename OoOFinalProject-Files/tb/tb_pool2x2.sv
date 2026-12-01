@@ -41,30 +41,28 @@ module tb_pool2x2;
     int errors = 0, words1 = 0, words2 = 0, checked = 0;
     int unsigned seed;
 
-    // Check pooled words in order as they appear.
+    // Check pooled words in order as they appear. n counts the words seen.
+    function automatic void check_word(input string tag, input int word,
+                                       input logic [23:0] got, input logic [23:0] exp,
+                                       inout int n);
+        for (int c = 0; c < 3; c++) begin
+            if (word != n || got[8*c +: 8] !== exp[8*c +: 8]) begin
+                if (errors < 8)
+                    $display("  %s mismatch word=%0d (expected word %0d) lane %0d got %0d expected %0d",
+                             tag, word, n, c, got[8*c +: 8], exp[8*c +: 8]);
+                errors++;
+            end
+        end
+        n++;
+    endfunction
+
     always @(posedge clk) begin
-        if (rst_n && pv1) begin
-            for (int c = 0; c < 3; c++) begin
-                if (int'(pw1) != words1 || pd1[8*c +: 8] !== gold_p1[words1*3 + c]) begin
-                    if (errors < 8)
-                        $display("  p1 mismatch word=%0d (expected word %0d) lane %0d got %0d expected %0d",
-                                 pw1, words1, c, pd1[8*c +: 8], gold_p1[words1*3 + c]);
-                    errors++;
-                end
-            end
-            words1++;
-        end
-        if (rst_n && pv2) begin
-            for (int c = 0; c < 3; c++) begin
-                if (int'(pw2) != words2 || pd2[8*c +: 8] !== gold_p2[words2*3 + c]) begin
-                    if (errors < 8)
-                        $display("  p2 mismatch word=%0d (expected word %0d) lane %0d got %0d expected %0d",
-                                 pw2, words2, c, pd2[8*c +: 8], gold_p2[words2*3 + c]);
-                    errors++;
-                end
-            end
-            words2++;
-        end
+        if (rst_n && pv1)
+            check_word("p1", int'(pw1), pd1,
+                       {gold_p1[words1*3 + 2], gold_p1[words1*3 + 1], gold_p1[words1*3]}, words1);
+        if (rst_n && pv2)
+            check_word("p2", int'(pw2), pd2,
+                       {gold_p2[words2*3 + 2], gold_p2[words2*3 + 1], gold_p2[words2*3]}, words2);
     end
 
     task automatic run_vector(input string dir);

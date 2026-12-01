@@ -110,15 +110,17 @@ module accelerator_top
     logic [31:0]              res_wdata, res_rdata;
     logic [31:0]              res_dbg;
 
-    // Debug byte address -> word and lane. ACT_B is masked to its 512-byte
-    // range first, so addresses above 511 alias exactly as a byte RAM would.
-    logic [ACT_A_ADDR_W-1:0]  dbg_a_byte;
-    logic [ACT_B_ADDR_W-1:0]  dbg_b_byte;
-    logic [1:0]               dbg_a_lane, dbg_b_lane;
-    assign dbg_a_byte = dbg.addr[ACT_A_ADDR_W-1:0];
-    assign dbg_b_byte = dbg.addr[ACT_B_ADDR_W-1:0];
-    assign dbg_a_lane = byte_to_lane(11'(dbg_a_byte));
-    assign dbg_b_lane = byte_to_lane(11'(dbg_b_byte));
+    // Debug byte address -> word and lane, with one divider shared by both
+    // banks. The address is first masked to the selected bank's byte range
+    // (2048 for ACT_A, 512 for ACT_B), so ACT_B addresses above 511 alias
+    // exactly as a byte RAM would.
+    logic [ACT_A_ADDR_W-1:0]  dbg_byte;
+    logic [ACT_A_WADDR_W-1:0] dbg_word;
+    logic [1:0]               dbg_lane;
+    assign dbg_byte = (dbg.sel == MEM_ACT_B) ? ACT_A_ADDR_W'(dbg.addr[ACT_B_ADDR_W-1:0])
+                                             : dbg.addr[ACT_A_ADDR_W-1:0];
+    assign dbg_word = byte_to_word(11'(dbg_byte));
+    assign dbg_lane = byte_to_lane(11'(dbg_byte));
 
     // ACT_A port A is write-only: conv2 writes a2; only the debug port reads.
     act_word_t act_a_rdata_unused;
@@ -129,7 +131,7 @@ module accelerator_top
         .a_addr_i  (act_a_addr),
         .a_wdata_i (act_a_wdata),
         .a_rdata_o (act_a_rdata_unused),
-        .b_addr_i  (ACT_A_WADDR_W'(byte_to_word(11'(dbg_a_byte)))),
+        .b_addr_i  (dbg_word),
         .b_rdata_o (act_a_dbg)
     );
 
@@ -139,7 +141,7 @@ module accelerator_top
         .a_addr_i  (act_b_addr),
         .a_wdata_i (act_b_wdata),
         .a_rdata_o (act_b_rdata),
-        .b_addr_i  (ACT_B_WADDR_W'(byte_to_word(11'(dbg_b_byte)))),
+        .b_addr_i  (ACT_B_WADDR_W'(dbg_word)),
         .b_rdata_o (act_b_dbg)
     );
 
@@ -243,7 +245,7 @@ module accelerator_top
         xmem.wgt_addr = (layer == L_FC) ? fc_wgt_addr : conv_wgt_addr;
 
         // ACT_A: a2 writes from conv2 only
-        act_a_we    = is_conv2 && conv_acta_we;
+        act_a_we    = conv_acta_we;
         act_a_addr  = conv_acta_addr;
         act_a_wdata = conv_acta_wdata;
 
@@ -281,19 +283,18 @@ module accelerator_top
 
 
     // ----- Debug Read Port (one cycle latency, like the RAM ports) -----
-    mem_sel_e dbg_sel_q;
-    logic [1:0] dbg_a_lane_q, dbg_b_lane_q;
+    mem_sel_e   dbg_sel_q;
+    logic [1:0] dbg_lane_q;
 
     always_ff @(posedge clk_i) begin
-        dbg_sel_q    <= dbg.sel;
-        dbg_a_lane_q <= dbg_a_lane;
-        dbg_b_lane_q <= dbg_b_lane;
+        dbg_sel_q  <= dbg.sel;
+        dbg_lane_q <= dbg_lane;
     end
 
     always_comb begin
         unique case (dbg_sel_q)
-            MEM_ACT_A: dbg.rdata = {24'd0, act_a_dbg[8*dbg_a_lane_q +: 8]};
-            MEM_ACT_B: dbg.rdata = {24'd0, act_b_dbg[8*dbg_b_lane_q +: 8]};
+            MEM_ACT_A: dbg.rdata = {24'd0, act_a_dbg[8*dbg_lane_q +: 8]};
+            MEM_ACT_B: dbg.rdata = {24'd0, act_b_dbg[8*dbg_lane_q +: 8]};
             MEM_RES:   dbg.rdata = res_dbg;
             default:   dbg.rdata = '0;
         endcase

@@ -7,16 +7,13 @@ package acc_internal_pkg;
 
     // Which layer currently owns the memory ports. The top level muxes every
     // memory port on this, so exactly one engine is active at a time.
-    // The 75-PE design fuses pooling into the convolutions, so the controller
-    // runs CONV1 -> CONV2 -> FC; the POOL values are kept for the 3-PE
-    // prototype on cdr-scaffold.
-    typedef enum logic [2:0] {
-        L_NONE  = 3'd0,
-        L_CONV1 = 3'd1,
-        L_POOL1 = 3'd2,
-        L_CONV2 = 3'd3,
-        L_POOL2 = 3'd4,
-        L_FC    = 3'd5
+    // Pooling is fused into the convolutions, so the controller runs
+    // CONV1 -> CONV2 -> FC.
+    typedef enum logic [1:0] {
+        L_NONE  = 2'd0,
+        L_CONV1 = 2'd1,
+        L_CONV2 = 2'd2,
+        L_FC    = 2'd3
     } layer_e;
 
     // New array: 25 kernel-tap multipliers per output channel

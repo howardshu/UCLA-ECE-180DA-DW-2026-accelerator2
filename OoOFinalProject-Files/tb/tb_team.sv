@@ -16,6 +16,8 @@
 //                    ties and an unaligned image offset
 //   +phases          print each job's cycle count per phase
 //   +only=<vector>   run just that course vector (with +trace: waveform)
+//   +offset=N        image offset for +only (make wave reads it from the
+//                    vector's summary.txt); default 0
 //   +trace=<file>    dump a VCD of the job (build with --trace; make wave)
 //   -GSYNC=1         run cnn_ext_mem with REGISTERED_READ=1
 //   -GSTALL_SEED=N   (N != 0) pseudo-random source stalls inside the conv
@@ -77,7 +79,10 @@ module tb_team #(
     //   stage 2: a2 words written to ACT_A during conv2
     //   stage 3: p2 words copied into ACT_B at the end of conv2
     // The four checks are independent: several can fire in the same cycle.
+    // Every hierarchical path into the DUT is defined here.
 `define DUT_LAYER   dut.layer
+`define CONV        dut.u_conv
+`define CONV_STALL  dut.conv_stall
 `define RQ_VALID    dut.conv_rq_valid
 `define RQ_DATA     dut.conv_rq_data
 `define ACTA_WE     dut.act_a_we
@@ -87,30 +92,32 @@ module tb_team #(
 `define ACTB_ADDR   dut.act_b_addr
 `define ACTB_WDATA  dut.act_b_wdata
 
+    localparam int STAGE_ELEMS [4] = '{A1_ELEMS, P1_ELEMS, A2_ELEMS, P2_ELEMS};
     int stage_errors [4];
     int stage_writes [4];   // elements (bytes) seen so far
 
     function automatic logic [7:0] gold(input int n, input int i);
+        if (i >= STAGE_ELEMS[n]) return 8'hxx;
         case (n)
-            0: return i < A1_ELEMS ? gold_a1[i] : 8'hxx;
-            1: return i < P1_ELEMS ? gold_p1[i] : 8'hxx;
-            2: return i < A2_ELEMS ? gold_a2[i] : 8'hxx;
-            default: return i < P2_ELEMS ? gold_p2[i] : 8'hxx;
+            0: return gold_a1[i];
+            1: return gold_p1[i];
+            2: return gold_a2[i];
+            default: return gold_p2[i];
         endcase
     endfunction
 
     // One output pixel: three channel bytes at element base, in order.
     function automatic void check_pixel(input int n, input int word,
-                                        input logic [7:0] got [3]);
+                                        input logic [23:0] got);
         int base;
         logic [7:0] exp;
         base = word * 3;
         for (int c = 0; c < 3; c++) begin
             exp = gold(n, base + c);
-            if (base != stage_writes[n] || got[c] !== exp) begin
+            if (base != stage_writes[n] || got[8*c +: 8] !== exp) begin
                 if (stage_errors[n] < 4)
                     $display("      layer %0d mismatch word=%0d lane=%0d (expected word %0d) got=%0d expected=%0d",
-                             n+1, word, c, stage_writes[n]/3, got[c], exp);
+                             n+1, word, c, stage_writes[n]/3, got[8*c +: 8], exp);
                 stage_errors[n]++;
             end
         end
@@ -118,31 +125,21 @@ module tb_team #(
     endfunction
 
     always @(posedge clk) begin : monitor_datapath
-        logic [7:0] px [3];
         if (rst_n) begin
-            if (`RQ_VALID && `DUT_LAYER == acc_internal_pkg::L_CONV1) begin
-                for (int c = 0; c < 3; c++) px[c] = `RQ_DATA[c];
-                check_pixel(0, stage_writes[0] / 3, px);
-            end
-            if (`ACTB_WE && `DUT_LAYER == acc_internal_pkg::L_CONV1) begin
-                for (int c = 0; c < 3; c++) px[c] = `ACTB_WDATA[8*c +: 8];
-                check_pixel(1, int'(`ACTB_ADDR), px);
-            end
-            if (`ACTA_WE && `DUT_LAYER == acc_internal_pkg::L_CONV2) begin
-                for (int c = 0; c < 3; c++) px[c] = `ACTA_WDATA[8*c +: 8];
-                check_pixel(2, int'(`ACTA_ADDR), px);
-            end
-            if (`ACTB_WE && `DUT_LAYER == acc_internal_pkg::L_CONV2) begin
-                for (int c = 0; c < 3; c++) px[c] = `ACTB_WDATA[8*c +: 8];
-                check_pixel(3, int'(`ACTB_ADDR), px);
-            end
+            if (`RQ_VALID && `DUT_LAYER == acc_internal_pkg::L_CONV1)
+                check_pixel(0, stage_writes[0] / 3, {`RQ_DATA[2], `RQ_DATA[1], `RQ_DATA[0]});
+            if (`ACTB_WE && `DUT_LAYER == acc_internal_pkg::L_CONV1)
+                check_pixel(1, int'(`ACTB_ADDR), `ACTB_WDATA);
+            if (`ACTA_WE && `DUT_LAYER == acc_internal_pkg::L_CONV2)
+                check_pixel(2, int'(`ACTA_ADDR), `ACTA_WDATA);
+            if (`ACTB_WE && `DUT_LAYER == acc_internal_pkg::L_CONV2)
+                check_pixel(3, int'(`ACTB_ADDR), `ACTB_WDATA);
         end
     end
 
     task automatic load_vector(input string name);
         string d;
         begin
-            for (int i=0; i<4; i++) begin stage_errors[i]=0; stage_writes[i]=0; end
             d = {cur_root, "/", name};
             xmem.load(d);
             $readmemh({d, "/golden_a1.hex"}, gold_a1);
@@ -180,13 +177,7 @@ module tb_team #(
             errs = 0;
             for (int i = 0; i < n; i++) begin
                 dbg_read(sel, i, got);
-                case (which)
-                    1: exp = {24'd0, gold_a1[i]};
-                    2: exp = {24'd0, gold_p1[i]};
-                    3: exp = {24'd0, gold_a2[i]};
-                    4: exp = {24'd0, gold_p2[i]};
-                    default: exp = gold_res[i];
-                endcase
+                exp = (which == 0) ? gold_res[i] : {24'd0, gold(which - 1, i)};
                 if (got !== exp) begin
                     if (errs < 4)
                         $display("      mismatch idx %0d: got %08h expected %08h",
@@ -197,10 +188,11 @@ module tb_team #(
         end
     endtask
 
+    // Layer n = 1..4 (a1, p1, a2, p2), as in +bringup. a1 and p1 are only
+    // checked as they stream; a2 and p2 are read back through the debug port.
     task automatic check_layer(input int n, output int errs);
         case (n)
-            1: errs = stage_errors[0] + (stage_writes[0] == A1_ELEMS ? 0 : 1);
-            2: errs = stage_errors[1] + (stage_writes[1] == P1_ELEMS ? 0 : 1);
+            1, 2: errs = stage_errors[n-1] + (stage_writes[n-1] == STAGE_ELEMS[n-1] ? 0 : 1);
             3: cmp_mem(MEM_ACT_A, A2_ELEMS, 3, errs);
             default: cmp_mem(MEM_ACT_B, P2_ELEMS, 4, errs);
         endcase
@@ -232,7 +224,7 @@ module tb_team #(
     // blocks new source reads, so it costs cycles during RUN only.
     int stall_cycles;
     initial stall_cycles = 0;
-    always @(posedge clk) if (rst_n && dut.conv_stall && dut_busy) stall_cycles++;
+    always @(posedge clk) if (rst_n && `CONV_STALL && dut_busy) stall_cycles++;
 
     // ----- per-phase cycle log ----------------------------------------------
     // A phase changes whenever the controller's layer or the conv engine's
@@ -248,11 +240,11 @@ module tb_team #(
             acc_internal_pkg::L_CONV1, acc_internal_pkg::L_CONV2: begin
                 string l;
                 l = `DUT_LAYER == acc_internal_pkg::L_CONV1 ? "conv1" : "conv2";
-                case (dut.u_conv.state_q)
-                    dut.u_conv.S_LOAD: return {l, " weights"};
-                    dut.u_conv.S_RUN:  return {l, " stream+pool"};
-                    dut.u_conv.S_COPY: return {l, " p2 copy"};
-                    default:           return {l, " handoff"};
+                case (`CONV.state_q)
+                    `CONV.S_LOAD: return {l, " weights"};
+                    `CONV.S_RUN:  return {l, " stream+pool"};
+                    `CONV.S_COPY: return {l, " p2 copy"};
+                    default:      return {l, " handoff"};
                 endcase
             end
             acc_internal_pkg::L_FC: return "fc + argmax";
@@ -282,8 +274,6 @@ module tb_team #(
                 $display("        %-20s %6d cycles", phase_names[i], stop - phase_start[i]);
             end
         end
-        phase_names.delete();
-        phase_start.delete();
     endtask
 
     // ----- CSR handshake ----------------------------------------------------
@@ -301,6 +291,18 @@ module tb_team #(
         end
     endtask
 
+    // At the next negedge: clear the per-job stream checks and phase log,
+    // drive the CSR fields and raise activate.
+    task automatic start_job(input logic [31:0] loc, input logic [31:0] len);
+        @(negedge clk);
+        for (int i = 0; i < 4; i++) begin stage_errors[i] = 0; stage_writes[i] = 0; end
+        phase_names.delete();
+        phase_start.delete();
+        csr_if.memory_location = loc;
+        csr_if.length          = len;
+        csr_if.activate        = 1'b1;
+    endtask
+
     // Raise activate, wait for done, check done is a held level, drop
     // activate, check done clears. Returns handshake errors in herrs.
     task automatic run_job(input logic [31:0] loc, input logic [31:0] len,
@@ -310,13 +312,7 @@ module tb_team #(
             herrs  = 0;
             cycles = 0;
             guard  = 0;
-            @(negedge clk);
-            for (int i=0; i<4; i++) begin stage_errors[i]=0; stage_writes[i]=0; end
-            phase_names.delete();
-            phase_start.delete();
-            csr_if.memory_location = loc;
-            csr_if.length          = len;
-            csr_if.activate        = 1'b1;
+            start_job(loc, len);
             while (!csr_if.done && guard < 2_000_000) begin
                 @(posedge clk); cycles++; guard++;
             end
@@ -327,8 +323,7 @@ module tb_team #(
             err = csr_if.error;
             if (!err && csr_if.done) begin
                 for (int i=0; i<4; i++) herrs += stage_errors[i];
-                if (stage_writes[0] != A1_ELEMS || stage_writes[1] != P1_ELEMS ||
-                    stage_writes[2] != A2_ELEMS || stage_writes[3] != P2_ELEMS) begin
+                if (stage_writes != STAGE_ELEMS) begin
                     $display("      incomplete layer write counts: %0d %0d %0d %0d",
                              stage_writes[0],stage_writes[1],stage_writes[2],stage_writes[3]);
                     herrs++;
@@ -381,6 +376,18 @@ module tb_team #(
         end
     endtask
 
+    // A job that must fail its configuration check: error and done, and the
+    // MAGIC word cleared so the failed job never looks successful.
+    task automatic expect_error_job(input string what, input logic [31:0] loc,
+                                    input logic [31:0] len);
+        int cyc, herrs;
+        logic err;
+        logic [31:0] magic;
+        run_job(loc, len, cyc, err, herrs);
+        dbg_read(MEM_RES, RES_MAGIC, magic);
+        report(what, herrs + (err ? 0 : 1) + (magic == 32'd0 ? 0 : 1));
+    endtask
+
     // -----------------------------------------------------------------------
     initial begin
         int cyc, herrs, e, e2;
@@ -405,12 +412,14 @@ module tb_team #(
         // ---- waveform / single-vector mode --------------------------------
         begin
             string only, wave;
+            int    only_offset;
             if ($value$plusargs("only=%s", only)) begin
                 if ($value$plusargs("trace=%s", wave)) begin
                     $dumpfile(wave);
                     $dumpvars(0, tb_team);
                 end
-                check_vector(only, only == "v5_offset" ? 32'h400 : 32'h000);
+                if (!$value$plusargs("offset=%d", only_offset)) only_offset = 0;
+                check_vector(only, only_offset);
                 repeat (5) @(posedge clk);
                 // one debug read of each memory, for the waveform
                 dbg_read(MEM_ACT_A, 4, word);
@@ -449,10 +458,7 @@ module tb_team #(
         report("repeated job", herrs + e2 + e);
 
         // ---- 4. bad length: error + done, MAGIC cleared --------------------
-        run_job(32'h000, 32'd123, cyc, err, herrs);
-        dbg_read(MEM_RES, RES_MAGIC, word);
-        report("bad length raises error and completes",
-               herrs + (err ? 0 : 1) + (word == 32'd0 ? 0 : 1));
+        expect_error_job("bad length raises error and completes", 32'h000, 32'd123);
 
         // ---- 5. bad offset (our assumption: image must fit in IMG) ---------
         run_job(32'h600, IMG_PIXELS, cyc, err, herrs);
@@ -464,10 +470,7 @@ module tb_team #(
 
         // ---- 7. reset mid-job ----------------------------------------------
         load_vector("v0_box");
-        @(negedge clk);
-        csr_if.memory_location = 32'h000;
-        csr_if.length          = IMG_PIXELS;
-        csr_if.activate        = 1'b1;
+        start_job(32'h000, IMG_PIXELS);
         repeat (500) @(posedge clk);
         do_reset();
         e = (csr_if.done || csr_if.error || dut_busy) ? 1 : 0;
@@ -478,10 +481,7 @@ module tb_team #(
 
         // Reset while fused pooling is writing p1, then verify a fresh job.
         load_vector("v2_random");
-        @(negedge clk);
-        csr_if.memory_location = 0;
-        csr_if.length = IMG_PIXELS;
-        csr_if.activate = 1;
+        start_job(32'h000, IMG_PIXELS);
         begin
             int guard;
             guard = 0;
@@ -508,27 +508,18 @@ module tb_team #(
         // ---- 9. bad MAGIC / bad version: error + done, MAGIC cleared -------
         load_vector("v0_box");
         xmem.par[PAR_MAGIC] = ~MAGIC;
-        run_job(32'h000, IMG_PIXELS, cyc, err, herrs);
-        dbg_read(MEM_RES, RES_MAGIC, word);
-        report("bad MAGIC raises error and completes",
-               herrs + (err ? 0 : 1) + (word == 32'd0 ? 0 : 1));
+        expect_error_job("bad MAGIC raises error and completes", 32'h000, IMG_PIXELS);
 
         load_vector("v0_box");
         xmem.par[PAR_VERSION] = xmem.par[PAR_VERSION] + 1;
-        run_job(32'h000, IMG_PIXELS, cyc, err, herrs);
-        dbg_read(MEM_RES, RES_MAGIC, word);
-        report("bad version raises error and completes",
-               herrs + (err ? 0 : 1) + (word == 32'd0 ? 0 : 1));
+        expect_error_job("bad version raises error and completes", 32'h000, IMG_PIXELS);
 
         check_vector("v3_zeros", 32'h000);
         report("error clears after bad MAGIC/version", csr_if.error ? 1 : 0);
 
         // ---- 10. CSR fields changed mid-job are ignored --------------------
         load_vector("v2_random");
-        @(negedge clk);
-        csr_if.memory_location = 32'h000;
-        csr_if.length          = IMG_PIXELS;
-        csr_if.activate        = 1'b1;
+        start_job(32'h000, IMG_PIXELS);
         repeat (300) @(posedge clk);
         @(negedge clk);
         csr_if.memory_location = 32'h400;
@@ -548,10 +539,7 @@ module tb_team #(
 
         // ---- 11. activate pulsed for one cycle still runs the job ----------
         load_vector("v4_ones");
-        @(negedge clk);
-        csr_if.memory_location = 32'h000;
-        csr_if.length          = IMG_PIXELS;
-        csr_if.activate        = 1'b1;
+        start_job(32'h000, IMG_PIXELS);
         @(negedge clk);
         csr_if.activate        = 1'b0;
         begin
@@ -591,8 +579,8 @@ module tb_team #(
             errs = 0;
             for (int k = 0; k < n; k++) begin
                 case (sels[k])
-                    MEM_ACT_A: exp = {24'd0, gold_a2[addrs[k]]};
-                    MEM_ACT_B: exp = {24'd0, gold_p2[addrs[k]]};
+                    MEM_ACT_A: exp = {24'd0, gold(2, addrs[k])};
+                    MEM_ACT_B: exp = {24'd0, gold(3, addrs[k])};
                     default:   exp = gold_res[addrs[k]];
                 endcase
                 if (data[k] !== exp) begin
