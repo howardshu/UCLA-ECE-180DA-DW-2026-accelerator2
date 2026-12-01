@@ -76,10 +76,10 @@ module acc_window #(
             if (advance) begin
                 window_valid_o <= (y_q >= 4) && (x_q >= 4);
 
-                if (x_q == IMG_W-1) begin
+                if (x_q == 5'(IMG_W-1)) begin
                     x_q <= '0;
 
-                    if (y_q == IMG_H-1)
+                    if (y_q == 5'(IMG_H-1))
                         active_q <= 1'b0;
                     else
                         y_q <= y_q + 1'b1;

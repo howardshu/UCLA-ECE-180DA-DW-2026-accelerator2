@@ -29,7 +29,7 @@ make lint              # lint the top level
 
 ## Results (75-PE design)
 
-One inference takes **1,932 cycles** from `activate` to `done` (the 3-PE prototype took 25,480), the same for every vector:
+One inference takes **1,932 cycles**, counted by the testbench from raising `activate` to seeing `done` (the 3-PE prototype took 25,480 by the same count), the same for every vector. The controller's busy counter (`dbg_cycles_o`) reads 1,930 when `done` rises: it skips the edge that leaves IDLE, and the testbench sees `done` one edge after it rises.
 
 | Phase | Cycles |
 |---|---|
@@ -40,7 +40,8 @@ One inference takes **1,932 cycles** from `activate` to `done` (the 3-PE prototy
 | Conv2 stream + fused pool2 (144 words, 3 lanes per window) | 283 |
 | p2 copy into ACT_B | 16 |
 | FC + argmax | 485 |
-| Engine handoffs, MAGIC | 7 |
+| Engine handoffs (4), MAGIC write (1) | 5 |
+| Testbench only: leaving IDLE, seeing `done` | 2 |
 
 `tb_team` passes 24/24 checks in `sim`, `sim-sync` and `sim-stall`: all six course vectors; a1, p1, a2 and p2 checked as they are produced; a2/p2 readback in the course layout; repeated jobs; bad length, offset, MAGIC and version; error recovery; reset mid-job and mid-pooling; CSR fields changed mid-job; a one-cycle activate pulse; back-to-back debug reads over 24-bit words; and our own vectors in `tb/vectors_team/` (argmax ties, an unaligned image offset).
 
