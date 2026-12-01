@@ -38,7 +38,7 @@ PE_RTL := rtl/pe/mac_unit.sv rtl/pe/accumulator.sv rtl/pe/pe_top.sv
 # Everything accelerator_top needs, for every full-design build.
 DUT_SRCS := $(PKGS) $(IFS) $(PE_RTL) $(RTL)
 
-VFLAGS := --binary --timing -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY \
+VFLAGS := --binary --timing --assert -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY \
           -Wno-UNUSEDPARAM -Wno-IMPORTSTAR -Wno-VARHIDDEN
 
 # A vector's image offset, from its summary.txt (0 if none): $(VEC_OFFSET) <dir>
