@@ -32,7 +32,7 @@ RTL  := rtl/acc_ram.sv rtl/acc_controller.sv rtl/acc_window.sv rtl/acc_tree.sv \
         rtl/acc_fc.sv rtl/accelerator_top.sv
 TB   := $(COMMON)/cnn_ext_mem.sv tb/tb_team.sv
 
-VFLAGS := --binary --timing -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY \
+VFLAGS := --binary --timing --assert -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY \
           -Wno-UNUSEDPARAM -Wno-IMPORTSTAR -Wno-VARHIDDEN
 
 .PHONY: model sim sim-sync sim-stall sim-course-local sim-core wave sim-pe sim-window sim-tree sim-array sim-pool lint lint-pe clean

@@ -83,31 +83,132 @@ module acc_conv75
     state_e state_q;
 
     logic [9:0] n_in;    // source pixels for this layer
-    logic [8:0] n_w;     // weights for this layer
     logic [7:0] n_pool;  // pooled pixels for this layer
     logic [4:0] in_w;    // input width
     assign n_in   = conv2_i ? 10'(P1_H * P1_W) : 10'(IMG_PIXELS);
-    assign n_w    = conv2_i ? 9'(C2_W_COUNT)   : 9'(C1_W_COUNT);
     assign n_pool = conv2_i ? 8'(N_P2)         : 8'(N_P1);
     assign in_w   = conv2_i ? 5'(P1_W)         : 5'(IMG_W);
 
 
-    // ----- LOAD: weights into local registers -----
-    wgt_t       w_q [NO][K][K][NC];
-    logic [8:0] ld_cnt;
+    // ----- Independent weight loader -----
+    // Conv1 computes from its own 75-byte bank while the loader fills
+    // the existing 225-byte bank with Conv2 weights
+    wgt_t c1_w_q [NO][K][K];
+    wgt_t w_q    [NO][K][K][NC];
+
+    logic c1_weights_ready_q, c2_weights_ready_q;
+    logic new_job;
+
+    logic       ld_active_q;
+    logic       ld_conv2_q;
+    logic [8:0] ld_cnt, ld_n_w;
     logic [1:0] ld_o, ld_c;
     logic [2:0] ld_r, ld_s;
-    logic       ld_ret_q;
-    logic [1:0] ld_ret_o, ld_ret_c;
-    logic [2:0] ld_ret_r, ld_ret_s;
     logic       ld_issue;
 
-    assign ld_issue   = (state_q == S_LOAD) && (ld_cnt < n_w);
-    assign wgt_addr_o = (conv2_i ? WGT_ADDR_W'(WGT_CONV2_BASE) : WGT_ADDR_W'(WGT_CONV1_BASE))
-                      + WGT_ADDR_W'(ld_cnt);
+    // Metadata follows the one-cycle WGT read
+    logic       ld_ret_q;
+    logic       ld_ret_conv2_q;
+    logic       ld_ret_last_q;
+    logic [1:0] ld_ret_o, ld_ret_c;
+    logic [2:0] ld_ret_r, ld_ret_s;
 
+    // start_i also pulses at the Conv2 boundary. Only Conv1 starts
+    // a new job and invalidates the prefetched banks
+    assign new_job = start_i && !conv2_i;
+    assign ld_n_w = ld_conv2_q ? 9'(C2_W_COUNT) : 9'(C1_W_COUNT);
+    assign ld_issue = ld_active_q && (ld_cnt < ld_n_w) && !new_job;
+    assign wgt_addr_o =
+        (ld_conv2_q ? WGT_ADDR_W'(WGT_CONV2_BASE) : WGT_ADDR_W'(WGT_CONV1_BASE))
+        + WGT_ADDR_W'(ld_cnt);
+
+    // Coefficient contents need no reset; readiness controls their use
     always_ff @(posedge clk_i) begin
-        if (ld_ret_q) w_q[ld_ret_o][ld_ret_r][ld_ret_s][ld_ret_c] <= wgt_rdata_i;
+        if (rst_ni && !new_job && ld_ret_q) begin
+            if (ld_ret_conv2_q)
+                w_q[ld_ret_o][ld_ret_r][ld_ret_s][ld_ret_c]
+                    <= wgt_rdata_i;
+            else
+                c1_w_q[ld_ret_o][ld_ret_r][ld_ret_s]
+                    <= wgt_rdata_i;
+        end
+    end
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+            ld_active_q <= 1'b0;
+            ld_conv2_q  <= 1'b0;
+            ld_cnt      <= '0;
+            {ld_o, ld_r, ld_s, ld_c} <= '0;
+
+            ld_ret_q       <= 1'b0;
+            ld_ret_conv2_q <= 1'b0;
+            ld_ret_last_q  <= 1'b0;
+            {ld_ret_o, ld_ret_r, ld_ret_s, ld_ret_c} <= '0;
+
+            c1_weights_ready_q <= 1'b0;
+            c2_weights_ready_q <= 1'b0;
+        end else if (new_job) begin
+            // Every job reloads both banks, including changed weights
+            ld_active_q <= 1'b1;
+            ld_conv2_q  <= 1'b0;
+            ld_cnt      <= '0;
+            {ld_o, ld_r, ld_s, ld_c} <= '0;
+
+            ld_ret_q       <= 1'b0;
+            ld_ret_conv2_q <= 1'b0;
+            ld_ret_last_q  <= 1'b0;
+            {ld_ret_o, ld_ret_r, ld_ret_s, ld_ret_c} <= '0;
+
+            c1_weights_ready_q <= 1'b0;
+            c2_weights_ready_q <= 1'b0;
+        end else begin
+            ld_ret_q <= ld_issue;
+
+            if (ld_issue) begin
+                ld_cnt         <= ld_cnt + 1'b1;
+                ld_ret_conv2_q <= ld_conv2_q;
+                ld_ret_last_q  <= (ld_cnt == ld_n_w - 9'd1);
+                ld_ret_o       <= ld_o;
+                ld_ret_r       <= ld_r;
+                ld_ret_s       <= ld_s;
+                ld_ret_c       <= ld_c;
+
+                // External order: [output][row][column][input channel]
+                // Conv1 has one input channel; Conv2 has three
+                if (!ld_conv2_q || ld_c == 2'(NC - 1)) begin
+                    ld_c <= '0;
+                    if (ld_s == 3'(K - 1)) begin
+                        ld_s <= '0;
+                        if (ld_r == 3'(K - 1)) begin
+                            ld_r <= '0;
+                            ld_o <= ld_o + 1'b1;
+                        end else begin
+                            ld_r <= ld_r + 1'b1;
+                        end
+                    end else begin
+                        ld_s <= ld_s + 1'b1;
+                    end
+                end else begin
+                    ld_c <= ld_c + 1'b1;
+                end
+            end
+
+            // This edge also writes the final returned coefficient
+            if (ld_ret_q && ld_ret_last_q) begin
+                if (!ld_ret_conv2_q) begin
+                    c1_weights_ready_q <= 1'b1;
+
+                    // Immediately schedule Conv2 prefetch
+                    ld_conv2_q <= 1'b1;
+                    ld_cnt     <= '0;
+                    {ld_o, ld_r, ld_s, ld_c} <= '0;
+                end else begin
+                    c2_weights_ready_q <= 1'b1;
+                    ld_active_q        <= 1'b0;
+                end
+            end
+        end
     end
 
 
@@ -117,7 +218,22 @@ module acc_conv75
     logic [1:0] bubble_q;
     logic       issue, src_valid_q;
 
-    assign issue      = (state_q == S_RUN) && (src_cnt < n_in) && !stall_i && (bubble_q == '0);
+    // First Conv1 window ends at source index 116:
+    // row 4 * width 28 + column 4
+    localparam int unsigned C1_FIRST_WINDOW_IDX = (K - 1) * IMG_W + (K - 1);
+    logic source_weights_ok;
+
+    // Allow Conv1 warm-up before its coefficients are ready, but do
+    // not request the pixel that creates the first window until ready
+    assign source_weights_ok = conv2_i ? c2_weights_ready_q
+                : (c1_weights_ready_q || src_cnt < 10'(C1_FIRST_WINDOW_IDX));
+
+    assign issue = (state_q == S_RUN) &&
+                   !start_i &&
+                   (src_cnt < n_in) &&
+                   !stall_i &&
+                   (bubble_q == '0) &&
+                   source_weights_ok;
     assign img_addr_o = cfg_img_base_i + IMG_ADDR_W'(src_cnt);
 
 
@@ -186,7 +302,7 @@ module acc_conv75
             for (int s = 0; s < 5; s++) begin
                 arr_win[r][s] = conv2_i ? win2[r][s][8*lane +: 8] : win1[r][s];
                 for (int o = 0; o < 3; o++) begin
-                    arr_w[o][r][s] = w_q[o][r][s][conv2_i ? lane : 2'd0];
+                    arr_w[o][r][s] = conv2_i ? w_q[o][r][s][lane] : c1_w_q[o][r][s];
                 end
             end
         end
@@ -276,10 +392,6 @@ module acc_conv75
         if (!rst_ni) begin
             state_q     <= S_IDLE;
             done_o      <= 1'b0;
-            ld_cnt      <= '0;
-            {ld_o, ld_r, ld_s, ld_c} <= '0;
-            ld_ret_q    <= 1'b0;
-            {ld_ret_o, ld_ret_r, ld_ret_s, ld_ret_c} <= '0;
             src_cnt     <= '0;
             in_x        <= '0;
             in_y        <= '0;
@@ -291,45 +403,20 @@ module acc_conv75
         end else begin
             done_o      <= 1'b0;
             src_valid_q <= issue;
-            ld_ret_q    <= ld_issue;
 
             if (start_i) begin
-                state_q  <= S_LOAD;
-                ld_cnt   <= '0;
-                {ld_o, ld_r, ld_s, ld_c} <= '0;
-                src_cnt  <= '0;
-                in_x     <= '0;
-                in_y     <= '0;
-                bubble_q <= '0;
-                out_cnt  <= '0;
-                pool_cnt <= '0;
-                copy_idx <= '0;
+                // Conv1 starts streaming alongside its weight load.
+                // Conv2 uses the prefetched bank, or waits for completion.
+                state_q <= (conv2_i && !c2_weights_ready_q) ? S_LOAD : S_RUN;
+                src_cnt     <= '0;
+                src_valid_q <= 1'b0;
+                in_x        <= '0;
+                in_y        <= '0;
+                bubble_q    <= '0;
+                out_cnt     <= '0;
+                pool_cnt    <= '0;
+                copy_idx    <= '0;
             end else begin
-                // weights: issue in [o][r][s][c] order, store on return
-                if (ld_issue) begin
-                    ld_cnt   <= ld_cnt + 1'b1;
-                    ld_ret_o <= ld_o;
-                    ld_ret_r <= ld_r;
-                    ld_ret_s <= ld_s;
-                    ld_ret_c <= ld_c;
-                    if (!conv2_i || ld_c == 2'(NC - 1)) begin
-                        ld_c <= '0;
-                        if (ld_s == 3'(K - 1)) begin
-                            ld_s <= '0;
-                            if (ld_r == 3'(K - 1)) begin
-                                ld_r <= '0;
-                                ld_o <= ld_o + 1'b1;
-                            end else begin
-                                ld_r <= ld_r + 1'b1;
-                            end
-                        end else begin
-                            ld_s <= ld_s + 1'b1;
-                        end
-                    end else begin
-                        ld_c <= ld_c + 1'b1;
-                    end
-                end
-
                 // source reads; conv2 leaves two idle cycles after each
                 // pixel that completes a window (lanes 1 and 2 of the slice)
                 if (bubble_q != '0) bubble_q <= bubble_q - 1'b1;
@@ -350,7 +437,8 @@ module acc_conv75
 
                 unique case (state_q)
                     S_IDLE: ;
-                    S_LOAD: if (ld_cnt == n_w && !ld_ret_q) state_q <= S_RUN;
+                    S_LOAD: if (c2_weights_ready_q) state_q <= S_RUN;
+                        // S_LOAD now only a fallback wait for Conv2 readiness
                     S_RUN:  if (pool_cnt == n_pool) begin
                                 if (conv2_i) begin
                                     state_q <= S_COPY;
