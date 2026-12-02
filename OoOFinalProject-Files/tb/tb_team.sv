@@ -269,12 +269,12 @@ module tb_team #(
     // readiness checks for parallelizing weight and image pixel loading for Conv1 
     // and prefetching Conv2 weights during Conv1 streaming
     always @(posedge clk) begin
-        if (rst_n && !dut.u_conv.start_i && dut.u_conv.arr_valid) begin
-            if (dut.u_conv.conv2_i) begin
-                assert (dut.u_conv.c2_weights_ready_q)
+        if (rst_n && !`CONV.start_i && `CONV.arr_valid) begin
+            if (`CONV.conv2_i) begin
+                assert (`CONV.c2_weights_ready_q)
                     else $fatal(1, "Conv2 issued before weights ready");
             end else begin
-                assert (dut.u_conv.c1_weights_ready_q)
+                assert (`CONV.c1_weights_ready_q)
                     else $fatal(1, "Conv1 issued before weights ready");
             end
         end

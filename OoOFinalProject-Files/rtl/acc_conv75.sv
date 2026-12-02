@@ -9,8 +9,14 @@
 // the HWC byte layout is preserved (byte = word*3 + c).
 //
 // Schedule (every read port has one cycle of latency):
-//   LOAD  read the layer's weights from WGT, one byte per cycle, into w_q
-//         (75 for conv1, 225 for conv2; WGT order is [o][r][s][c]).
+//   Weights: an independent loader reads WGT one byte per cycle in [o][r][s][c]
+//         order. A new job (start_i in conv1) loads the 75 conv1 weights into
+//         c1_w_q, then immediately prefetches the 225 conv2 weights into w_q.
+//         Conv1 streams alongside its weight load and only holds back the
+//         pixel that completes the first window (source index 116) until
+//         c1_weights_ready_q; conv2 normally finds w_q ready.
+//   LOAD  only a fallback wait at the start of conv2 if the prefetch has not
+//         finished.
 //   RUN   issue one source read per cycle (784 IMG bytes or 144 ACT_B words).
 //         Returned pixels stream into acc_window; each complete window goes
 //         to acc_conv_array. Conv1 sends one slice per window. Conv2 sends

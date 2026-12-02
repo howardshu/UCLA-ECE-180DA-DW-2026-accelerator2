@@ -29,14 +29,14 @@ make lint              # lint the top level
 
 ## Results (75-PE design)
 
-One inference takes **1,932 cycles**, counted by the testbench from raising `activate` to seeing `done` (the 3-PE prototype took 25,480 by the same count), the same for every vector. The controller's busy counter (`dbg_cycles_o`) reads 1,930 when `done` rises: it skips the edge that leaves IDLE, and the testbench sees `done` one edge after it rises.
+One inference takes **1,628 cycles**, counted by the testbench from raising `activate` to seeing `done` (the 3-PE prototype took 25,480 by the same count, so 15.7x fewer), the same for every vector. The controller's busy counter (`dbg_cycles_o`) reads 1,626 when `done` rises: it skips the edge that leaves IDLE, and the testbench sees `done` one edge after it rises.
+
+Weight loading is hidden behind streaming: the Conv1 weights (75) load into their own bank while the first image pixels stream in (they are ready long before pixel 116 completes the first window), and the Conv2 weights (225) are prefetched during Conv1. Without this overlap the count was 1,932.
 
 | Phase | Cycles |
 |---|---|
 | Setup: config check, PARAM preload | 42 |
-| Conv1 weights (75) | 77 |
 | Conv1 stream + fused pool1 (784 pixels) | 795 |
-| Conv2 weights (225) | 227 |
 | Conv2 stream + fused pool2 (144 words, 3 lanes per window) | 283 |
 | p2 copy into ACT_B | 16 |
 | FC + argmax | 485 |
@@ -55,7 +55,7 @@ ACT_A and ACT_B hold one 24-bit word per pixel, lane *c* = channel *c*, so HWC b
 |---|---|
 | `rtl/accelerator_top.sv` | Top level: ports required by the course testbench, internal memories, port routing |
 | `rtl/acc_controller.sv` | CSR handshake, config checks, PARAM preload, layer sequencing |
-| `rtl/acc_conv75.sv` | 75-PE convolution engine: weight load, source reads, Conv2 lane slicing, fused pooling, a2/p1/p2 writes |
+| `rtl/acc_conv75.sv` | 75-PE convolution engine: background weight loader (Conv1 bank, Conv2 prefetch), source reads, Conv2 lane slicing, fused pooling, a2/p1/p2 writes |
 | `rtl/acc_window.sv` | Row buffers and 5x5 window generator (Conv1: 28x28 bytes; Conv2: 12x12 24-bit words) |
 | `rtl/acc_tree.sv` | Five-stage signed 25-product reduction tree |
 | `rtl/acc_conv_array.sv` | 75 multipliers, three reduction trees, channel accumulation, bias and requantization |
