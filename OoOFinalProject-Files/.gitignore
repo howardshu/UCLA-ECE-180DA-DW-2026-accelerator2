@@ -3,3 +3,6 @@ __pycache__/
 *.vcd
 *.fst
 .DS_Store
+
+/docs/cdr-plan.md
+/docs/accelerator-optimization-handoff.md

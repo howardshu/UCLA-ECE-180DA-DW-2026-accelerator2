@@ -2,7 +2,6 @@
 
 Fixed-function accelerator for a small MNIST CNN, attached to the RV32 out-of-order core through `csr_accelerator_if`. The course files (`common/`, `tb/tb_accelerator.sv`, `tb/vectors/`) come from upstream [nader-sehat/UCLA-ECE-180DA-DW-2026](https://github.com/nader-sehat/UCLA-ECE-180DA-DW-2026/tree/main/OoOFinalProject-Files); everything else in this directory is ours.
 
-The design, the verified arithmetic, open questions and the CDR schedule are in [docs/cdr-plan.md](docs/cdr-plan.md).
 
 ## Quick start
 
