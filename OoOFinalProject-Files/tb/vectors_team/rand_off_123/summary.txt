@@ -1,0 +1,8 @@
+vector        : rand_off_123
+seed          : 13
+image offset  : 0x123
+shift1,shift2 : 8, 8
+conv1 out     : 866/1728 nonzero, 284 saturated
+conv2 out     : 74/192 nonzero, 8 saturated
+logits        : [-49510, 57676, -97203, -138, 31709, -60865, -30348, -42933, 32639, -27619]
+predicted     : 1
