@@ -89,6 +89,16 @@ module acc_controller
     logic [31:0]             par_q [PAR_LAST + 1];
     logic [31:0]             cycles_q;
 
+    // Layer order: pooling is fused into the convolutions, so the 75-PE
+    // design runs CONV1 -> CONV2 -> FC.
+    function automatic layer_e next_layer(input layer_e l);
+        unique case (l)
+            L_CONV1: return L_CONV2;
+            L_CONV2: return L_FC;
+            default: return L_NONE;   // after FC: release the ports for MAGIC
+        endcase
+    endfunction
+
     // ----- Configuration checks -----
     // ASSUMPTION (confirm on Campuswire): an offset is valid when the whole
     // 784-byte image fits in IMG, not only the two slot bases 0x000/0x400.
@@ -156,8 +166,7 @@ module acc_controller
                 // Release the memory ports after FC so the MAGIC write in
                 // S_MAGIC reaches RES through the controller's port.
                 S_WAIT: if (engine_done_i) begin
-                    layer_q <= (layer_q == L_FC) ? L_NONE
-                                                 : layer_e'(layer_q + 1'b1);
+                    layer_q <= next_layer(layer_q);
                 end
                 default: ;
             endcase

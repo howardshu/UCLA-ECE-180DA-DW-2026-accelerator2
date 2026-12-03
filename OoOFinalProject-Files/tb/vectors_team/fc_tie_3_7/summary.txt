@@ -1,0 +1,8 @@
+vector        : fc_tie_3_7
+seed          : 11
+image offset  : 0x000
+shift1,shift2 : 8, 8
+conv1 out     : 1079/1728 nonzero, 419 saturated
+conv2 out     : 128/192 nonzero, 27 saturated
+logits        : [-2, -2, -2, -1, -2, -2, -2, -1, -2, -2]
+predicted     : 3
