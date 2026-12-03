@@ -153,3 +153,14 @@ sim-pool: $(COMMON)/accelerator_pkg.sv
 	    $(call pick,accelerator_cnn_pkg.sv) \
 	    rtl/acc_pool.sv rtl/acc_pool2x2.sv tb/tb_pool2x2.sv -o Vtb
 	$(BUILD)/pool/Vtb +vectors=$(VECTORS) $(POOL_ARGS)
+
+# Five-lane FC arithmetic, prefetch gaps, early start and reset recovery.
+.PHONY: sim-fc
+sim-fc:
+	@mkdir -p $(BUILD)/fc $(BUILD)/fc_lat2
+	verilator $(VFLAGS) --top-module tb_fc --Mdir $(BUILD)/fc \
+	    $(PKGS) rtl/acc_fc.sv tb/tb_fc.sv -o Vtb
+	$(BUILD)/fc/Vtb
+	verilator $(VFLAGS) --top-module tb_fc -GRD_LAT=2 --Mdir $(BUILD)/fc_lat2 \
+	    $(PKGS) rtl/acc_fc.sv tb/tb_fc.sv -o Vtb
+	$(BUILD)/fc_lat2/Vtb

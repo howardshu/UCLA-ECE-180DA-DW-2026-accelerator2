@@ -82,6 +82,7 @@ module tb_team #(
     // Every hierarchical path into the DUT is defined here.
 `define DUT_LAYER   dut.layer
 `define CONV        dut.u_conv
+`define FC          dut.u_fc
 `define CONV_STALL  dut.conv_stall
 `define RQ_VALID    dut.conv_rq_valid
 `define RQ_DATA     dut.conv_rq_data
@@ -277,6 +278,34 @@ module tb_team #(
                 assert (`CONV.c1_weights_ready_q)
                     else $fatal(1, "Conv1 issued before weights ready");
             end
+        end
+    end
+
+    // Check external-port ownership and the actual FC work per job.
+    int fc_weight_reads, fc_issues, fc_writes;
+    always @(posedge clk) begin
+        if (!rst_n || `FC.prefetch_start_i) begin
+            fc_weight_reads = 0;
+            fc_issues = 0;
+            fc_writes = 0;
+        end else begin
+            if (`FC.pf_issue) begin
+                assert (!dut.conv_wgt_busy &&
+                        int'(xmem_if.wgt_addr) == WGT_FC_BASE + fc_weight_reads)
+                    else $fatal(1, "FC prefetch lost WGT ownership/order");
+                fc_weight_reads++;
+            end
+            if (`CONV.done_o && !`CONV.conv2_i)
+                assert (dut.fc_weights_ready && fc_weight_reads == FC_W_COUNT)
+                    else $fatal(1, "FC prefetch was not hidden inside Conv1");
+            if (`FC.start_i)
+                assert (dut.fc_weights_ready && fc_weight_reads == FC_W_COUNT)
+                    else $fatal(1, "FC started before prefetch completed");
+            if (`FC.issuing) fc_issues++;
+            if (`FC.res_we_o) fc_writes++;
+            if (`FC.done_o)
+                assert (fc_issues == 32 && fc_writes == FC_O + 1)
+                    else $fatal(1, "FC issue/write counts: %0d/%0d", fc_issues, fc_writes);
         end
     end
 
@@ -509,6 +538,27 @@ module tb_team #(
         run_job(0, IMG_PIXELS, cyc, err, herrs);
         check_layer(4, e2);
         report("recovers from reset during pooling", e + herrs + e2 + (err ? 1 : 0));
+
+        // Abort FC prefetch's final pending read, the FC product pipeline,
+        // and the first group's serialized writes. Each recovery reloads
+        // changed weights, so stale buffer validity cannot pass unnoticed.
+        for (int phase = 0; phase < 3; phase++) begin
+            load_vector("v0_box");
+            start_job(0, IMG_PIXELS);
+            case (phase)
+                0: wait (`FC.pf_ret_q.valid && `FC.pf_ret_q.last);
+                1: wait (`FC.issuing && `FC.pix_q == 4'd8);
+                2: wait (`FC.res_we_o && `FC.res_addr_o == RES_ADDR_W'(2));
+            endcase
+            @(negedge clk);
+            do_reset();
+            e = (dut.fc_weights_ready || `FC.done_o || `FC.res_we_o) ? 1 : 0;
+            load_vector("v2_random");
+            run_job(0, IMG_PIXELS, cyc, err, herrs);
+            check_res(e2);
+            report($sformatf("FC reset recovery phase %0d (changed weights)", phase),
+                   e + herrs + e2 + (err ? 1 : 0));
+        end
 
         // ---- 8. our own vectors: argmax ties, unaligned offset --------------
         if (team_root != "") begin

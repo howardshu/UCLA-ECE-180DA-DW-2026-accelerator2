@@ -17,7 +17,8 @@ make sim BRINGUP=4     # final readback checks p2 (ACT_B) instead of RES; all la
 make sim-course-local  # the course tb_accelerator.sv, with local stand-ins for its unreleased files
 make sim-core          # the core's CSR program through a model of the backend CSR unit
 make wave VEC=v2_random  # one job: VCD in build/wave/ plus a per-phase cycle log
-make sim-pe            # single-PE arithmetic and control checks (used by FC)
+make sim-pe            # standalone legacy single-PE arithmetic and control checks
+make sim-fc            # 15-multiplier FC: random arithmetic, prefetch gaps and reset recovery
 make sim-window        # row buffers and window-register checks
 make sim-tree          # reduction-tree arithmetic and pipeline checks
 make sim-array         # 75-multiplier array and channel-accumulation checks
@@ -29,9 +30,9 @@ make lint              # lint the top level
 
 ## Results (75-PE design)
 
-One inference takes **1,628 cycles**, counted by the testbench from raising `activate` to seeing `done` (the 3-PE prototype took 25,480 by the same count, so 15.7x fewer), the same for every vector. The controller's busy counter (`dbg_cycles_o`) reads 1,626 when `done` rises: it skips the edge that leaves IDLE, and the testbench sees `done` one edge after it rises.
+One inference takes **1,185 cycles**, counted by the testbench from raising `activate` to seeing `done` (the 3-PE prototype took 25,480 by the same count, so 21.5x fewer), the same for every vector. The controller's busy counter (`dbg_cycles_o`) reads 1,183 when `done` rises: it skips the edge that leaves IDLE, and the testbench sees `done` one edge after it rises.
 
-Weight loading is hidden behind streaming: the Conv1 weights (75) load into their own bank while the first image pixels stream in (they are ready long before pixel 116 completes the first window), and the Conv2 weights (225) are prefetched during Conv1. Without this overlap the count was 1,932.
+Weight loading is hidden behind streaming: the Conv1 weights (75) load into their own bank while the first image pixels stream in (they are ready long before pixel 116 completes the first window), and the Conv2 weights (225) are prefetched during Conv1. The FC loader then uses the released WGT port to prefetch all 480 FC bytes into five banks of 32 x 24 bits, finishing before Conv1 ends. Five neuron lanes each multiply the same three activation bytes by their own weights, processing neurons 0-4 then 5-9 in 32 issue cycles. Products are registered before reduction/accumulation, and completed logits drain in order through the single RES port. The previous scalar-FC design took 1,628 cycles with convolution prefetch, or 1,932 without it. The 15-multiplier FC reduces total cycles by 443 (27.2%) from 1,628; these are RTL cycle measurements, not synthesized timing or resource results.
 
 | Phase | Cycles |
 |---|---|
@@ -39,11 +40,11 @@ Weight loading is hidden behind streaming: the Conv1 weights (75) load into thei
 | Conv1 stream + fused pool1 (784 pixels) | 795 |
 | Conv2 stream + fused pool2 (144 words, 3 lanes per window) | 283 |
 | p2 copy into ACT_B | 16 |
-| FC + argmax | 485 |
+| FC + argmax (32 issues, pipeline and serialized writes) | 42 |
 | Engine handoffs (4), MAGIC write (1) | 5 |
 | Testbench only: leaving IDLE, seeing `done` | 2 |
 
-`tb_team` passes 24/24 checks in `sim`, `sim-sync` and `sim-stall`: all six course vectors; a1, p1, a2 and p2 checked as they are produced; a2/p2 readback in the course layout; repeated jobs; bad length, offset, MAGIC and version; error recovery; reset mid-job and mid-pooling; CSR fields changed mid-job; a one-cycle activate pulse; back-to-back debug reads over 24-bit words; and our own vectors in `tb/vectors_team/` (argmax ties, an unaligned image offset).
+`tb_team` passes 27/27 checks in `sim`, `sim-sync` and `sim-stall`: all six course vectors; a1, p1, a2 and p2 checked as they are produced; a2/p2 readback in the course layout; repeated jobs; bad length, offset, MAGIC and version; error recovery; reset mid-job and mid-pooling; CSR fields changed mid-job; a one-cycle activate pulse; back-to-back debug reads over 24-bit words; and our own vectors in `tb/vectors_team/` (argmax ties, an unaligned image offset). Three additional resets target the final FC-prefetch return, FC computation and logit serialization, followed by changed-weight recovery jobs. Assertions check WGT ownership/order, completion of all 480 FC reads before Conv1 ends, and exactly 32 FC issues and 11 RES writes. `make sim-fc` independently checks scalar golden logits across 35 jobs at each of one- and two-cycle activation latency, including full-range biases, signed extremes, overflow, all-negative ties, gapped prefetch, early compute start and reset recovery.
 
 ## Memory layout
 
@@ -61,13 +62,14 @@ ACT_A and ACT_B hold one 24-bit word per pixel, lane *c* = channel *c*, so HWC b
 | `rtl/acc_conv_array.sv` | 75 multipliers, three reduction trees, channel accumulation, bias and requantization |
 | `rtl/acc_pool2x2.sv` | Raster-order 2x2 max pooling for three channels (row buffer plus `acc_pool` lanes) |
 | `rtl/acc_pool.sv` | One max-pool lane: running maximum with clear |
-| `rtl/acc_fc.sv` | Fully connected layer and signed argmax on packed p2 words (one PE, 485 cycles) |
+| `rtl/acc_fc.sv` | Five 3-multiplier neuron lanes, 480-byte banked prefetch, serialized logits and signed argmax (42 cycles) |
 | `rtl/acc_conv.sv`, `rtl/acc_pool_engine.sv` | 3-PE prototype engines, kept for the `cdr-scaffold` fallback; not built into the top |
 | `rtl/pe/` | Bias-initialized MAC PE with shift, ReLU and saturation in one clamp |
 | `rtl/acc_ram.sv` | Block-RAM-style memory with a debug read port |
 | `rtl/acc_internal_pkg.sv` | Internal types, packed-word constants, byte-to-word helpers, requant |
 | `rtl/stubs/` | Stand-ins for course files the testbench needs but the repo does not ship yet |
 | `tb/tb_team.sv` | Our testbench (mirrors the course `tb_accelerator.sv` checks) |
+| `tb/tb_fc.sv` | Independent FC arithmetic, prefetch, latency and reset tests |
 | `tb/tb_window.sv` | Window contents, valid timing, input pauses, restart and reset checks |
 | `tb/tb_tree.sv` | Reduction arithmetic, pipeline timing, channel flags and flush checks |
 | `tb/tb_conv_array.sv` | Conv1/Conv2 arithmetic, requantization, pipeline timing, input bubbles and flush checks |
