@@ -29,8 +29,8 @@
 //   - each csrr writes its destination (writeback_valid, writeback_pdst), and
 //     a dependent instruction reads the polled status through the PRF.
 //
-// Nothing drives branches or loads: the LSU port is idle and no uop is under
-// an unresolved branch.
+// sim-backend ties off the LSU port. sim-system adds a load/store smoke test
+// against the real memory subsystem. Neither mode dispatches branches.
 //
 //   +vectors=<dir>   course tb/vectors directory (required)
 //   -GSYNC=1         run cnn_ext_mem with REGISTERED_READ=1
@@ -75,11 +75,44 @@ module tb_backend_integration #(
         .dbg_cycles_o ()
     );
 
-    // The LSU is idle: it accepts nothing and returns nothing.
+`ifdef TB_SYSTEM_MEMORY
+    data_memory_if ram_if ();
+    logic misaligned, mem_error, mem_fatal, force_reset_req;
+    int ram_read_words, ram_request_stalls;
+
+    memory_subsystem_top u_memory (
+        .clk_i             (clk),
+        .rst_ni            (rst_n),
+        .backend_if        (mem_if),
+        .main_mem_if       (ram_if),
+        .misaligned_o      (misaligned),
+        .mem_error_o       (mem_error),
+        .quiesce_i         (1'b0),
+        .drained_o         (),
+        .force_reset_req_o (force_reset_req),
+        .mem_fatal_o       (mem_fatal)
+    );
+
+    system_test_ram u_ram (.clk_i(clk), .rst_ni(rst_n), .bus(ram_if));
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            ram_read_words     <= 0;
+            ram_request_stalls <= 0;
+        end else if (ram_if.request_valid) begin
+            if (!ram_if.request_ready)
+                ram_request_stalls <= ram_request_stalls + 1;
+            else if (!ram_if.write)
+                ram_read_words <= ram_read_words + 1;
+        end
+    end
+`else
+    // The LSU is idle: it accepts nothing and returns nothing
     assign mem_if.issue_ready  = 1'b0;
     assign mem_if.busy         = 1'b0;
     assign mem_if.result_valid = 1'b0;
     assign mem_if.result       = '0;
+`endif
 
     // ----- uop builders -----------------------------------------------------
     localparam arch_reg_t X5 = 5'd5, X6 = 5'd6, X7 = 5'd7, X8 = 5'd8;
@@ -308,6 +341,67 @@ module tb_backend_integration #(
         else           $display("  FAIL %s (%0d errors)", what, errs);
     endfunction
 
+`ifdef TB_SYSTEM_MEMORY
+    // Use x6 as the base, x7 as the store source, and x5 as the load destination.
+    function automatic renamed_uop_t memory_uop(input mem_cmd_e cmd,
+                                            input mem_size_e size,
+                                            input logic [31:0] offset);
+        renamed_uop_t u = '0;
+        u.decoded.mem_cmd   = cmd;
+        u.decoded.mem_size  = size;
+        u.decoded.immediate = offset;
+        u.decoded.rs1       = X6;
+        u.decoded.uses_rs1   = 1'b1;
+        u.psrc1             = P_LOC;
+        if (cmd == MEM_STORE) begin
+            u.decoded.uop_class = UOP_STORE;
+            u.decoded.rs2       = X7;
+            u.decoded.uses_rs2  = 1'b1;
+            u.psrc2             = P_LEN;
+        end else begin
+            u.decoded.uop_class = UOP_LOAD;
+            u.decoded.rd        = X5;
+            u.decoded.writes_rd = 1'b1;
+            u.pdst              = P_STATUS;
+            u.has_destination   = 1'b1;
+        end
+        return u;
+    endfunction
+
+    task automatic check_cpu_memory();
+        execution_result_t rec;
+        logic [31:0] value;
+
+        exec(li(X6, P_LOC, 32'h40), value);
+        issue(memory_uop(MEM_LOAD, MEM_WORD, 32'd0), rec);
+        retire();
+        report("cold LW refilled one line from stalled RAM",
+            (rec.writeback_valid && rec.writeback_pdst == P_STATUS &&
+                rec.value === 32'hCAFE_0040 &&
+                ram_read_words == mem_pkg::WORDS_PER_LINE &&
+                ram_request_stalls > 0) ? 0 : 1);
+
+        exec(li(X7, P_LEN, 32'h1234_5678), value);
+        issue(memory_uop(MEM_STORE, MEM_WORD, 32'd0), rec);
+        retire();
+        report("SW completed without register writeback", rec.writeback_valid ? 1 : 0);
+
+        exec(li(X7, P_LEN, 32'hA5), value);
+        issue(memory_uop(MEM_STORE, MEM_BYTE, 32'd1), rec);
+        retire();
+        report("SB completed without register writeback", rec.writeback_valid ? 1 : 0);
+
+        issue(memory_uop(MEM_LOAD, MEM_WORD, 32'd0), rec);
+        retire();
+        exec(mv(X8, P_COPY, X5, P_STATUS), value);
+        report($sformatf("SW/SB -> LW -> dependent MV returned %08h", value),
+            (rec.writeback_valid && rec.writeback_pdst == P_STATUS &&
+                rec.value === 32'h1234_A578 && value === 32'h1234_A578) ? 0 : 1);
+        report("memory subsystem reported no faults",
+            (misaligned || mem_error || mem_fatal || force_reset_req) ? 1 : 0);
+    endtask
+`endif
+
     string root;
 
     // Full job on one vector; checks status and RES[0..11].
@@ -352,6 +446,11 @@ module tb_backend_integration #(
         repeat (4) @(posedge clk);
         @(negedge clk);
         rst_n = 1'b1;
+
+    `ifdef TB_SYSTEM_MEMORY
+        $display("=== sim-system: real LSU/L1/L2 with test RAM ===");
+        check_cpu_memory();
+    `endif
 
         // 1. every course vector through the real CSR path
         classify("v0_box",    32'h000);
