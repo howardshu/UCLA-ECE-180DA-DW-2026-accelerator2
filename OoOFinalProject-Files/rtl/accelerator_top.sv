@@ -162,6 +162,7 @@ module accelerator_top
     acc_t                     conv_bias [C1_OC];
     logic [IMG_ADDR_W-1:0]    conv_img_addr;
     logic [WGT_ADDR_W-1:0]    conv_wgt_addr, fc_wgt_addr;
+    logic                     conv_wgt_busy, fc_weights_ready, fc_prefetch_enable;
     logic                     conv_actb_we, conv_acta_we;
     logic [ACT_B_WADDR_W-1:0] conv_actb_addr, fc_src_addr;
     logic [ACT_A_WADDR_W-1:0] conv_acta_addr;
@@ -211,6 +212,7 @@ module accelerator_top
         .img_rdata_i    (img_rdata),
         .wgt_addr_o     (conv_wgt_addr),
         .wgt_rdata_i    (wgt_rdata),
+        .wgt_busy_o     (conv_wgt_busy),
         .actb_we_o      (conv_actb_we),
         .actb_addr_o    (conv_actb_addr),
         .actb_wdata_o   (conv_actb_wdata),
@@ -228,6 +230,9 @@ module accelerator_top
         .start_i     (fc_start),
         .done_o      (fc_done),
         .cfg_bias_i  (fc_bias),
+        .prefetch_start_i  (conv_start && is_conv1),
+        .prefetch_enable_i (fc_prefetch_enable),
+        .weights_ready_o   (fc_weights_ready),
         .src_addr_o  (fc_src_addr),
         .src_rdata_i (act_b_rdata),
         .wgt_addr_o  (fc_wgt_addr),
@@ -239,10 +244,15 @@ module accelerator_top
 
 
     // ----- Memory Port Routing -----
+    assign fc_prefetch_enable = !conv_wgt_busy &&
+                               !fc_weights_ready &&
+                               (is_conv1 || is_conv2 || layer == L_FC);
     always_comb begin
         // External memories
         xmem.img_addr = is_conv1 ? conv_img_addr : '0;
-        xmem.wgt_addr = (layer == L_FC) ? fc_wgt_addr : conv_wgt_addr;
+        // Convolution owns WGT through its final return. FC then prefetches
+        // during convolution, without reading or changing activation RAM.
+        xmem.wgt_addr = conv_wgt_busy ? conv_wgt_addr : fc_wgt_addr;
 
         // ACT_A: a2 writes from conv2 only
         act_a_we    = conv_acta_we;

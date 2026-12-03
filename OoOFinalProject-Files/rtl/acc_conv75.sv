@@ -58,6 +58,7 @@ module acc_conv75
     // WGT read port
     output logic [WGT_ADDR_W-1:0]    wgt_addr_o,
     input  wgt_t                     wgt_rdata_i,
+    output logic                     wgt_busy_o,
 
     // ACT_B port: conv1 writes p1; conv2 reads p1, then copies p2 in
     output logic                     actb_we_o,
@@ -127,6 +128,8 @@ module acc_conv75
     assign new_job = start_i && !conv2_i;
     assign ld_n_w = ld_conv2_q ? 9'(C2_W_COUNT) : 9'(C1_W_COUNT);
     assign ld_issue = ld_active_q && (ld_cnt < ld_n_w) && !new_job;
+    // Keep ownership through the final returned coefficient.
+    assign wgt_busy_o = ld_active_q || ld_ret_q;
     assign wgt_addr_o =
         (ld_conv2_q ? WGT_ADDR_W'(WGT_CONV2_BASE) : WGT_ADDR_W'(WGT_CONV1_BASE))
         + WGT_ADDR_W'(ld_cnt);
