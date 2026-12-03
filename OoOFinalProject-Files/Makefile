@@ -64,7 +64,7 @@ define tb_team
 endef
 TEAM_ARGS = +team_vectors=$(TEAM_VECTORS) +bringup=$(BRINGUP)
 
-.PHONY: model sim sim-sync sim-stall sim-course-local sim-core sim-backend wave sim-pe sim-window sim-tree sim-array sim-pool lint lint-pe clean
+.PHONY: model sim sim-sync sim-stall sim-course-local sim-core sim-system sim-backend wave sim-pe sim-window sim-tree sim-array sim-pool lint lint-pe clean
 
 lint-pe:
 	verilator --lint-only -Wall --top-module pe_top $(PE_RTL)
@@ -139,6 +139,19 @@ sim-backend: $(COMMON)/accelerator_pkg.sv
 	        $(COMMON)/cnn_ext_mem.sv tb/tb_backend_integration.sv -o Vtb || exit $$?; \
 	    $(BUILD)/backend$$s/Vtb +vectors=$(VECTORS) || exit $$?; \
 	done
+
+# Real backend, LSU and caches, with test RAM and the CNN vector banks.
+MEMORY := $(COMMON)/data_memory_if.sv memory/mem_pkg.sv \
+          memory/lsu.sv memory/l1_tree_plru.sv memory/l2_bip_lru.sv \
+          memory/line_transfer.sv memory/l1_cache.sv memory/l2_cache.sv \
+          memory/memory_subsystem_top.sv
+
+sim-system: $(COMMON)/accelerator_pkg.sv
+	@mkdir -p $(BUILD)/system
+	verilator $(BACKEND_VFLAGS) +define+TB_SYSTEM_MEMORY --top-module tb_backend_integration \
+	    -GSYNC=1 --Mdir $(BUILD)/system $(COMMON)/rv32_ooo_pkg.sv $(DUT_SRCS) $(BACKEND) \
+	    $(MEMORY) $(COMMON)/cnn_ext_mem.sv tb/system_test_ram.sv tb/tb_backend_integration.sv -o Vtb
+	$(BUILD)/system/Vtb +vectors=$(VECTORS)
 
 # One job with a VCD for the waveform viewer, plus its per-phase cycle log.
 # make wave VEC=v2_random  ->  build/wave/<VEC>.vcd
