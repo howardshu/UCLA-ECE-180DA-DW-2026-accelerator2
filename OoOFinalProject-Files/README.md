@@ -16,6 +16,7 @@ make sim-stall         # same checks with random source stalls, both memory mode
 make sim BRINGUP=4     # final readback checks p2 (ACT_B) instead of RES; all layer streams still checked
 make sim-course-local  # the course tb_accelerator.sv, with local stand-ins for its unreleased files
 make sim-core          # the core's CSR program through a model of the backend CSR unit
+make sim-backend       # the same program through the backend group's real backend_top (backend/), both memory modes
 make wave VEC=v2_random  # one job: VCD in build/wave/ plus a per-phase cycle log
 make sim-pe            # standalone legacy single-PE arithmetic and control checks
 make sim-fc            # 15-multiplier FC: random arithmetic, prefetch gaps and reset recovery

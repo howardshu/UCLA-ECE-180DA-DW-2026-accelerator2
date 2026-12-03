@@ -38,6 +38,15 @@ PE_RTL := rtl/pe/mac_unit.sv rtl/pe/accumulator.sv rtl/pe/pe_top.sv
 # Everything accelerator_top needs, for every full-design build.
 DUT_SRCS := $(PKGS) $(IFS) $(PE_RTL) $(RTL)
 
+# The backend group's RTL (backend/, copied unmodified) for the integration
+# bench. It needs the shared core package and interfaces from common/.
+BACKEND := $(COMMON)/rv32_ooo_pkg.sv backend/uiq_pkg.sv \
+           $(COMMON)/frontend_backend_if.sv $(COMMON)/backend_memory_if.sv \
+           backend/alu.sv backend/alu_implementation.sv backend/branch_execution_unit.sv \
+           backend/branch_resolution.sv backend/completion_arb.sv backend/csr_implementation.sv \
+           backend/memory_execution_unit.sv backend/prf.sv backend/ready_table.sv \
+           backend/uiq.sv backend/backend_top.sv
+
 VFLAGS := --binary --timing --assert -Wall -Wno-fatal -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY \
           -Wno-UNUSEDPARAM -Wno-IMPORTSTAR -Wno-VARHIDDEN
 
@@ -53,7 +62,20 @@ define tb_team
 endef
 TEAM_ARGS = +team_vectors=$(TEAM_VECTORS) +bringup=$(BRINGUP)
 
-.PHONY: model sim sim-sync sim-stall sim-course-local sim-core wave sim-pe sim-window sim-tree sim-array sim-pool lint lint-pe clean
+.PHONY: model sim sim-sync sim-stall sim-course-local sim-core sim-backend wave sim-pe sim-window sim-tree sim-array sim-pool lint lint-pe clean
+
+# Integration: the backend group's backend_top and our accelerator_top on one
+# csr_accelerator_if; the bench plays the frontend/ROB. Both memory modes.
+# Their unused-port and unused-signal warnings are silenced to keep the log readable.
+BACKEND_VFLAGS := $(VFLAGS) -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN
+sim-backend: $(COMMON)/accelerator_pkg.sv
+	@for s in 0 1; do \
+	    mkdir -p $(BUILD)/backend$$s; \
+	    verilator $(BACKEND_VFLAGS) --top-module tb_backend_integration -GSYNC=$$s \
+	        --Mdir $(BUILD)/backend$$s $(BACKEND) $(DUT_SRCS) $(COMMON)/cnn_ext_mem.sv \
+	        tb/tb_backend_integration.sv -o Vtb || exit $$?; \
+	    $(BUILD)/backend$$s/Vtb +vectors=$(VECTORS) || exit $$?; \
+	done
 
 lint-pe:
 	verilator --lint-only -Wall --top-module pe_top $(PE_RTL)
