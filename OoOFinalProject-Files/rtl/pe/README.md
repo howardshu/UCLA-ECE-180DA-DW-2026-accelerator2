@@ -45,32 +45,18 @@ A sufficiently extreme bias can overflow even when the products alone fit.
 
 ## Verification and integration
 
-Run `make lint-pe` and `make sim-pe` from the repository root. The testbench
+Run `make lint-pe` and `make sim-pe` from `OoOFinalProject-Files/`. The testbench
 checks every cycle against integer arithmetic, directed reset/clear/stall/bias
 and overflow cases, randomized controls, and a second DATA_W=4 / ACC_W=16 PE.
 For every supplied vector it streams all conv1 and conv2 dot products and all
 10 FC logits through the PE, comparing final outputs to golden files. Conv2
 and FC use golden pooled inputs to isolate PE arithmetic from layer engines.
 
-The PE is independently buildable and has no package dependencies.
-`rtl/acc_conv.sv` instantiates three PEs, one per output channel, broadcasts the
-activation, and supplies separate weights and biases. It preloads 75/225 bytes
-of weights into three banks, pipelines operand addresses for the one-cycle
-read latency, and serializes the three result bytes onto ACT_A.
+The standalone PE has no package dependencies. The earlier three-PE
+prototype used this module and took 25,480 testbench cycles per inference.
 
-`rtl/acc_pool_engine.sv` implements unsigned 2x2 stride-2 max pooling from
-ACT_A to ACT_B with one comparator and a running maximum register. It reads the
-four samples of each output sequentially. Convolution and pooling remain
-separate passes through the existing controller/memory interfaces (not fused).
-`rtl/acc_pool.sv` holds the fused pooling lane for the 75-PE design.
-
-`rtl/acc_fc.sv` reuses one `pe_top` for the fully connected layer: `first_mac_i`
-loads each neuron's bias, `sum_o` is the int32 logit, and `requant_o` is unused.
-
-Run `make sim` and `make sim-sync` for full inference in both external memory
-modes. The testbench checks every output write, address and count at all four
-layers, including layers overwritten later, across all six course vectors, plus
-the final RES words. It also checks repeat jobs, invalid configuration and
-recovery from resets during convolution and pooling. Nominal jobs take
-**25,480 testbench cycles** for full inference. The earlier 24,997-cycle figure
-was measured with the FC stub and is kept only as a historical reference.
+The final accelerator uses a 75-multiplier convolution array with fused
+pooling and a separate 15-multiplier FC engine. Run `make sim` and
+`make sim-sync` from `OoOFinalProject-Files/` to reproduce the 1,185-cycle
+no-stall result. See the [accelerator README](../../README.md) for the
+full verification procedure.
