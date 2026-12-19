@@ -28,8 +28,6 @@ PKGS := $(COMMON)/accelerator_pkg.sv \
 IFS  := $(COMMON)/csr_accelerator_if.sv \
         $(call pick,cnn_mem_if.sv) \
         $(call pick,acc_debug_if.sv)
-# 75-PE design. The 3-PE engines (acc_conv.sv, acc_pool_engine.sv) stay in
-# rtl/ for the cdr-scaffold fallback but are no longer built into the top.
 RTL  := rtl/acc_ram.sv rtl/acc_controller.sv rtl/acc_window.sv rtl/acc_tree.sv \
         rtl/acc_conv_array.sv rtl/acc_pool.sv rtl/acc_pool2x2.sv rtl/acc_conv75.sv \
         rtl/acc_fc.sv rtl/accelerator_top.sv

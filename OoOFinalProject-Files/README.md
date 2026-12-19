@@ -63,7 +63,6 @@ ACT_A and ACT_B hold one 24-bit word per pixel, lane *c* = channel *c*, so HWC b
 | `rtl/acc_pool2x2.sv` | Raster-order 2x2 max pooling for three channels (row buffer plus `acc_pool` lanes) |
 | `rtl/acc_pool.sv` | One max-pool lane: running maximum with clear |
 | `rtl/acc_fc.sv` | Five 3-multiplier neuron lanes, 480-byte banked prefetch, serialized logits and signed argmax (42 cycles) |
-| `rtl/acc_conv.sv`, `rtl/acc_pool_engine.sv` | 3-PE prototype engines, kept for the `cdr-scaffold` fallback; not built into the top |
 | `rtl/pe/` | Bias-initialized MAC PE with shift, ReLU and saturation in one clamp |
 | `rtl/acc_ram.sv` | Block-RAM-style memory with a debug read port |
 | `rtl/acc_internal_pkg.sv` | Internal types, packed-word constants, byte-to-word helpers, requant |
